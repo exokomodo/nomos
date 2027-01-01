@@ -1,0 +1,24 @@
+load("@rules_cc//cc:defs.bzl", "cc_library")
+load("//:defs.bzl", "NOMOS_COPTS")
+
+cc_library(
+    name = "nomos",
+    srcs = [
+        "src/nomos/aot_arm64.c",
+        "src/nomos/ipc.c",
+        "src/nomos/ndron.c",
+        "src/nomos/nir.c",
+        "src/nomos/virtio_nir.c",
+    ],
+    hdrs = [
+        "include/nomos/aot_arm64.h",
+        "include/nomos/cap.h",
+        "include/nomos/ipc.h",
+        "include/nomos/ndron.h",
+        "include/nomos/nir.h",
+        "include/nomos/virtio_nir.h",
+    ],
+    copts = NOMOS_COPTS,
+    includes = ["include"],
+    visibility = ["//visibility:public"],
+)

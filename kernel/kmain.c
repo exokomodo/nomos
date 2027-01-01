@@ -256,9 +256,9 @@ void nomos_kmain(void) {
     uart_puts(" | ArenaQuantum=16384B\n");
 
     /* Runtime-align to 16 KB and pick a 64 KB window inside g_fine_mmu_pool inside one 2 MB L2 slice */
-    uintptr_t p0 =
-        ((uintptr_t)g_fine_mmu_pool + (NDRON_ARENA_QUANTUM - 1UL)) & ~(uintptr_t)(NDRON_ARENA_QUANTUM - 1UL);
-    uintptr_t fine_base =
+    const uintptr_t qmask = (uintptr_t)(NDRON_ARENA_QUANTUM - 1UL);
+    uintptr_t       p0    = ((uintptr_t)g_fine_mmu_pool + qmask) & ~qmask;
+    uintptr_t       fine_base =
         ((p0 >> 21U) == ((p0 + 3UL * NDRON_ARENA_QUANTUM - 1UL) >> 21U)) ? p0 : (p0 + 4UL * NDRON_ARENA_QUANTUM);
     uintptr_t code_slot_probe  = fine_base;
     uintptr_t code_slot_notify = fine_base + NDRON_ARENA_QUANTUM;
@@ -303,9 +303,9 @@ void nomos_kmain(void) {
     uart_putc('\n');
 
     /* 3. Initialize CSpace, 16 KB Arenas, Async Channels, PublishSlot & PodRing */
-    uint32_t init_pid      = 0U;
-    void*    aligned_slabs = (void*)(((uintptr_t)g_phys_arena_pool + (NDRON_ARENA_QUANTUM - 1UL)) &
-                                     ~(uintptr_t)(NDRON_ARENA_QUANTUM - 1UL));
+    uint32_t  init_pid      = 0U;
+    uintptr_t slabs_addr    = ((uintptr_t)g_phys_arena_pool + qmask) & ~qmask;
+    void*     aligned_slabs = (void*)slabs_addr;
     KASSERT(nomos_kernel_init(&g_kernel, aligned_slabs, 16U, &init_pid) == NOMOS_OK, "nomos_kernel_init failed");
 
     nomos_cap_t boot_cap = NOMOS_CAP_INVALID;

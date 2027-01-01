@@ -1,60 +1,64 @@
 # Nomos
 
-Clean-room `MIT-0` capability microkernel, `NIR` bytecode install-time AOT runtime, zero-parse
-16 KB `DRON v2` arena IPC & content-addressed Datalog object store, immediate-mode semantic UI
-compositor with Day-1 AI agent observability, and paren-optional Lisp-1 shell (`nsh`).
+Clean-room `MIT-0` capability microkernel, `NIR` bytecode install-time AOT runtime (`aarch64` &
+`x86_64`), zero-parse 16 KB `DRON v2` arena IPC & `BLAKE3` content-addressed Datalog object store,
+immediate-mode semantic UI compositor with `virtio-gpu` 2D scanout & Day-1 AI agent observability,
+paren-optional Lisp-1 shell (`nsh`), and capability-scoped networking (`netd`).
 
 See [Proposal 0004](../workspace/planning/proposals/0004-nomos.md) and
 [Design 0004](../workspace/planning/designs/0004-nomos.md) in `exokomodo/workspace` for the full
-system specification and `M0`–`M6` milestone roadmap.
+6-layer system specification.
 
-## Implemented Architecture (`M0` – `M2`)
+## Implemented Architecture (`M0` – `M6`)
 
-- **`M0` — `DRON v2` ("Arena-DRON") — `include/nomos/ndron.h`:**
-  - Zero-allocation, freestanding-clean C23 structured binary arena codec aligned on **16 KB**
-    page quanta (`NDRON_ARENA_QUANTUM = 16384`).
-  - 64-byte `"NDRN"` header, O(1) interned symbol table, 16-byte fixed-stride value slots, and
-    signed 32-bit slot-relative offsets—allowing raw `memcpy` or zero-copy MMU page-flipping at
-    arbitrary virtual addresses with **zero parsing and zero pointer relocation**.
-  - Lossless bidirectional bridge with S-expression `.dron` text (`nil`, `#t`/`#f`, `i64`, `f64`,
-    `String`, `#x"bytes"`, `Symbol`, `:keyword`, `@ref`, `@cap/N`, `List`, `Map`, `^Tagged`).
-- **`M0` — `NIR` Bytecode Verifier & `aarch64` `W^X` AOT Engine — `include/nomos/nir.h`, `include/nomos/aot_arm64.h`:**
-  - `LP64` typed SSA bytecode allowing zero-GC manual memory management inside each process's MMU
-    sandbox while statically rejecting capability handle forgery (`NIR_TY_CAP`) and unauthorized
-    hardware `MMIO` operations (`NIR_MOD_DRIVER`).
-  - Pure-C23 `NIR -> aarch64` native machine-code AOT compiler with strict `W^X` (`RW-` -> icache
-    flush -> `R-X`) `CodeArena` minting and 2-instruction `NIR_OP_DRON_REL_PTR` zero-parse
-    traversal.
-- **`M1` — ARMv8 EL1 MMU, `VBAR_EL1` Vectors, Thread Scheduler & Four-Mode Arena IPC — `include/nomos/ipc.h`, `kernel/arch_arm64.h`, `kernel/kmain.c`:**
-  - 39-bit Stage-1 EL1 MMU page tables (Normal Write-Back RAM + `Device-nGnRnE` MMIO + 4 KB L3
-    fine page protection enforcing hardware `W^X` and unmapped Arena translation faults).
-  - `VBAR_EL1` exception vector table dispatching `svc #0` syscalls, ARM Generic Timer ticks, and
-    AAPCS64 kernel thread context switching across isolated 16 KB stacks.
+- **`M0` — `DRON v2` ("Arena-DRON") & `NIR` Bytecode Verifier — `include/nomos/ndron.h`, `include/nomos/nir.h`:**
+  - Zero-allocation, freestanding-clean C23 16 KB binary arena codec with O(1) interned symbols,
+    16-byte fixed-stride value slots, signed 32-bit slot-relative offsets, and lossless `.dron`
+    S-expression text round-trip.
+  - `LP64` typed SSA bytecode (`NIR`) allowing zero-GC manual memory management inside each
+    process's MMU sandbox while statically rejecting capability forgery (`NIR_TY_CAP`) and
+    unprivileged `MMIO` (`NIR_MOD_DRIVER`).
+- **`M1` — ARMv8 EL1 MMU, `VBAR_EL1` Vectors, Thread Scheduler & Four-Mode Arena IPC — `include/nomos/ipc.h`, `kernel/arch_arm64.h`:**
+  - 39-bit Stage-1 EL1 MMU page tables enforcing hardware `W^X` and unmapped Arena translation
+    faults, `svc #0` syscall traps, ARM Generic Timer, and AAPCS64 thread context switching.
   - Generation-counted `CSpace` capabilities, `nomos_sys_spawn` (zero `fork()`), and four
-    deadlock-free memory sharing primitives (`move`, `seal`, triple-buffered `PublishSlot`, and
-    POD-enforced `PodRing`).
-- **`M2` — In-OS `compilerd` & Portable `.nir` Bytecode VirtIO Drivers — `include/nomos/virtio_nir.h`:**
-  - Bare-metal `compilerd` verifies `.nir` (`NIR_MOD_DRIVER`) bytecode packages (`virtio_probe.nir`
-    and `virtio_notify.nir`) and mints hardware-MMU-enforced `R-X` `CodeArena`s at boot.
-  - Scans QEMU's `virtio-mmio` bus (`0x0a000000..0x0a003e00`), enumerates `virtio-gpu` and
-    `virtio-blk`, and performs a live `virtio-blk` virtqueue DMA Sector-0 read of a zero-parse
-    `DRON v2` `^DiskSuperblock` directly into a 16 KB Arena.
+    deadlock-free sharing modes (`move`, `seal`, triple-buffered `PublishSlot`, and POD-enforced
+    `PodRing`), booting as both an ARM64 `Image` and UEFI PE32+ `BOOTAA64.EFI`.
+- **`M2` — In-OS `compilerd` & Portable `.nir` Bytecode VirtIO Drivers — `include/nomos/aot_arm64.h`, `include/nomos/virtio_nir.h`:**
+  - Bare-metal `compilerd` mints hardware `R-X` `CodeArena`s for `virtio_probe.nir` and
+    `virtio_notify.nir`, scans QEMU's `virtio-mmio` bus, reads Sector-0 `DRON v2` superblocks via
+    `virtio-blk` DMA, and transfers 2D scanout framebuffers to `virtio-gpu`.
+- **`M3` — `stored` `BLAKE3` Content-Addressed Object DB, Datalog & `^Package` Sysroots — `include/nomos/blake3.h`, `include/nomos/stored.h`:**
+  - Official-vector-verified `BLAKE3-256` content addressing over sealed `DRON v2` arenas,
+    transactional `Root` CAS handles, capability-scoped stratified Datalog queries (including
+    negation-as-failure), and Nix-style declarative `^Package` dependency verification & spawning.
+- **`M4` — `nsh` Paren-Optional Lisp-1 Shell — `include/nomos/nsh.h`:**
+  - Single-namespace Lisp-1 interpreter supporting bare top-level calls (`foo 1 2 (bar 3)`),
+    deterministic 0-arg callable dispatch (`ps` vs. variable values), `(quote)` / `(values)`,
+    keyword map accessors (`(:pid p)`), and typed `|` `DRON` pipelines.
+- **`M5` — Semantic OS `compositor`, `SPIR-V` `^Canvas` & Day-1 AI Agent Bus — `include/nomos/ui.h`:**
+  - Immediate-mode UI builder (`button`, `slider`, handle-referenced `text-editor`, SPIR-V 1.x
+    verified `canvas`) publishing `^UiFrame` arenas to `compositor`, RGBA8888 theme rasterization
+    (`midnight`, `paper`, `high-contrast`), `virtio-gpu` 2D scanout presentation, and
+    capability-gated `UiInspect` / `UiAct` semantic agent control.
+- **`M6` — Capability-Scoped Networking (`netd`) & `NIR -> x86_64` AOT Backend — `include/nomos/net_cap.h`, `include/nomos/aot_x86_64.h`:**
+  - Zero-ambient-authority `nomos_net_cap_t` narrowing IPv4 CIDR prefixes, port windows, protocol
+    masks (`TCP` / `TLS13` / `HTTPS`), and DNS domain suffixes.
+  - Pure-C23 System V AMD64 `NIR -> x86_64` `W^X` AOT backend executing identical `.nir` app and
+    VirtIO driver packages natively on both `aarch64` and `x86_64` CPUs.
 
 ## Quickstart
 
 ```sh
-# Format check + ASan/UBSan & Release unit tests
+# Format check + 8 Bazel C23 test suites (ASan/UBSan & Release)
 make check
 make test
 make test CONFIG=release
 
-# Run the host zero-parse PublishSlot + AI Agent UI inspection demo
-bazel run //examples:demo
-
-# Cross-compile and boot the bare-metal aarch64 microkernel + VirtIO devices in QEMU
+# Boot full M0-M6 bare-metal aarch64 OS stack + VirtIO-Blk/GPU in QEMU
 make qemu-test
 
-# Boot via EDK2 UEFI firmware (BOOTAA64.EFI) + VirtIO devices
+# Boot via EDK2 UEFI firmware (BOOTAA64.EFI)
 make qemu-uefi-test
 ```
 

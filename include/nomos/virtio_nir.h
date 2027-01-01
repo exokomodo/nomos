@@ -115,6 +115,15 @@ bool nomos_virtio_blk_read_sector(uintptr_t                mmio_base,
                                   void*                    dst_512b,
                                   nomos_virtio_notify_fn_t aot_notify_fn);
 
+/* Initializes a VirtIO-GPU 2D scanout resource and flushes a rendered RGBA8888 framebuffer */
+bool nomos_virtio_gpu_present_2d(uintptr_t                mmio_base,
+                                 uint32_t                 mmio_version,
+                                 void*                    dma_arena_16k,
+                                 const uint32_t*          fb_rgba,
+                                 uint32_t                 width,
+                                 uint32_t                 height,
+                                 nomos_virtio_notify_fn_t aot_notify_fn);
+
 #ifdef __cplusplus
 }
 #endif

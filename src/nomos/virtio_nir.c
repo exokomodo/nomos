@@ -232,3 +232,231 @@ bool nomos_virtio_blk_read_sector(uintptr_t                mmio_base,
     }
     return false;
 }
+
+/* ---------------- VirtIO-GPU 2D Scanout Presenter ---------------- */
+
+#define VIRTIO_GPU_CMD_RESOURCE_CREATE_2D 0x0101U
+#define VIRTIO_GPU_CMD_SET_SCANOUT 0x0103U
+#define VIRTIO_GPU_CMD_RESOURCE_FLUSH 0x0104U
+#define VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D 0x0105U
+#define VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING 0x0106U
+#define VIRTIO_GPU_RESP_OK_NODATA 0x1100U
+#define VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM 1U
+
+typedef struct virtio_gpu_ctrl_hdr {
+    uint32_t type;
+    uint32_t flags;
+    uint64_t fence_id;
+    uint32_t ctx_id;
+    uint8_t  ring_idx;
+    uint8_t  padding[3];
+} virtio_gpu_ctrl_hdr_t;
+
+typedef struct virtio_gpu_rect {
+    uint32_t x;
+    uint32_t y;
+    uint32_t width;
+    uint32_t height;
+} virtio_gpu_rect_t;
+
+typedef struct virtio_gpu_res_create_2d {
+    virtio_gpu_ctrl_hdr_t hdr;
+    uint32_t              resource_id;
+    uint32_t              format;
+    uint32_t              width;
+    uint32_t              height;
+} virtio_gpu_res_create_2d_t;
+
+typedef struct virtio_gpu_mem_entry {
+    uint64_t addr;
+    uint32_t length;
+    uint32_t padding;
+} virtio_gpu_mem_entry_t;
+
+typedef struct virtio_gpu_attach_backing {
+    virtio_gpu_ctrl_hdr_t  hdr;
+    uint32_t               resource_id;
+    uint32_t               nr_entries;
+    virtio_gpu_mem_entry_t entry;
+} virtio_gpu_attach_backing_t;
+
+typedef struct virtio_gpu_set_scanout {
+    virtio_gpu_ctrl_hdr_t hdr;
+    virtio_gpu_rect_t     r;
+    uint32_t              scanout_id;
+    uint32_t              resource_id;
+} virtio_gpu_set_scanout_t;
+
+typedef struct virtio_gpu_transfer_2d {
+    virtio_gpu_ctrl_hdr_t hdr;
+    virtio_gpu_rect_t     r;
+    uint64_t              offset;
+    uint32_t              resource_id;
+    uint32_t              padding;
+} virtio_gpu_transfer_2d_t;
+
+typedef struct virtio_gpu_res_flush {
+    virtio_gpu_ctrl_hdr_t hdr;
+    virtio_gpu_rect_t     r;
+    uint32_t              resource_id;
+    uint32_t              padding;
+} virtio_gpu_res_flush_t;
+
+static bool gpu_submit_cmd(uintptr_t                mmio_base,
+                           virtq_desc_t*            desc,
+                           virtq_avail_t*           avail,
+                           volatile virtq_used_t*   used,
+                           uint16_t*                avail_seq_inout,
+                           const void*              cmd,
+                           uint32_t                 cmd_len,
+                           virtio_gpu_ctrl_hdr_t*   resp_buf,
+                           nomos_virtio_notify_fn_t aot_notify_fn) {
+    vio_zero(resp_buf, sizeof(*resp_buf));
+    desc[0].addr  = (uint64_t)(uintptr_t)cmd;
+    desc[0].len   = cmd_len;
+    desc[0].flags = VIRTQ_DESC_F_NEXT;
+    desc[0].next  = 1U;
+
+    desc[1].addr  = (uint64_t)(uintptr_t)resp_buf;
+    desc[1].len   = sizeof(*resp_buf);
+    desc[1].flags = VIRTQ_DESC_F_WRITE;
+    desc[1].next  = 0U;
+
+    uint16_t slot                        = *avail_seq_inout;
+    avail->ring[slot % NOMOS_VIRTQ_SIZE] = 0U;
+#if defined(__aarch64__)
+    __asm__ volatile("dsb ish" : : : "memory");
+#endif
+    (*avail_seq_inout)++;
+    avail->idx = *avail_seq_inout;
+#if defined(__aarch64__)
+    __asm__ volatile("dsb ish" : : : "memory");
+#endif
+
+    (void)aot_notify_fn(mmio_base, 0);
+
+    for (uint32_t spin = 0U; spin < 2000000U; ++spin) {
+        if (used->idx >= *avail_seq_inout) {
+#if defined(__aarch64__)
+            __asm__ volatile("dsb ish" : : : "memory");
+#endif
+            uint32_t isr = vio_mmio_r32(mmio_base, VIRTIO_MMIO_INTERRUPT_STATUS);
+            if (isr != 0U) {
+                vio_mmio_w32(mmio_base, VIRTIO_MMIO_INTERRUPT_ACK, isr);
+            }
+            return resp_buf->type == VIRTIO_GPU_RESP_OK_NODATA;
+        }
+    }
+    return false;
+}
+
+bool nomos_virtio_gpu_present_2d(uintptr_t                mmio_base,
+                                 uint32_t                 mmio_version,
+                                 void*                    dma_arena_16k,
+                                 const uint32_t*          fb_rgba,
+                                 uint32_t                 width,
+                                 uint32_t                 height,
+                                 nomos_virtio_notify_fn_t aot_notify_fn) {
+    if (dma_arena_16k == NULL || fb_rgba == NULL || aot_notify_fn == NULL ||
+        ((uintptr_t)dma_arena_16k & 0xFFFUL) != 0UL) {
+        return false;
+    }
+
+    vio_zero(dma_arena_16k, 16384U);
+    uint8_t*               dma      = (uint8_t*)dma_arena_16k;
+    virtq_desc_t*          desc     = (virtq_desc_t*)(void*)(dma + 0x0000U);
+    virtq_avail_t*         avail    = (virtq_avail_t*)(void*)(dma + 0x0080U);
+    volatile virtq_used_t* used     = (volatile virtq_used_t*)(void*)(dma + 0x1000U);
+    uint8_t*               cmd_slot = dma + 0x2000U;
+    virtio_gpu_ctrl_hdr_t* resp     = (virtio_gpu_ctrl_hdr_t*)(void*)(dma + 0x2200U);
+
+    vio_mmio_w32(mmio_base, VIRTIO_MMIO_DRIVER_FEATURES, 0U);
+    uint32_t st = VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER;
+    if (mmio_version >= 2U) {
+        st |= VIRTIO_STATUS_FEATURES_OK;
+        vio_mmio_w32(mmio_base, VIRTIO_MMIO_STATUS, st);
+    }
+
+    vio_mmio_w32(mmio_base, VIRTIO_MMIO_QUEUE_SEL, 0U);
+    if (vio_mmio_r32(mmio_base, VIRTIO_MMIO_QUEUE_NUM_MAX) < NOMOS_VIRTQ_SIZE) {
+        return false;
+    }
+    vio_mmio_w32(mmio_base, VIRTIO_MMIO_QUEUE_NUM, NOMOS_VIRTQ_SIZE);
+
+    if (mmio_version == 1U) {
+        vio_mmio_w32(mmio_base, VIRTIO_MMIO_GUEST_PAGE_SIZE, 4096U);
+        vio_mmio_w32(mmio_base, VIRTIO_MMIO_QUEUE_ALIGN, 4096U);
+        vio_mmio_w32(mmio_base, VIRTIO_MMIO_QUEUE_PFN, (uint32_t)((uintptr_t)desc >> 12U));
+    } else {
+        uintptr_t dpa = (uintptr_t)desc;
+        uintptr_t apa = (uintptr_t)avail;
+        uintptr_t upa = (uintptr_t)used;
+        vio_mmio_w32(mmio_base, VIRTIO_MMIO_QUEUE_DESC_LOW, (uint32_t)(dpa & 0xFFFFFFFFUL));
+        vio_mmio_w32(mmio_base, VIRTIO_MMIO_QUEUE_DESC_HIGH, (uint32_t)((uint64_t)dpa >> 32U));
+        vio_mmio_w32(mmio_base, VIRTIO_MMIO_QUEUE_AVAIL_LOW, (uint32_t)(apa & 0xFFFFFFFFUL));
+        vio_mmio_w32(mmio_base, VIRTIO_MMIO_QUEUE_AVAIL_HIGH, (uint32_t)((uint64_t)apa >> 32U));
+        vio_mmio_w32(mmio_base, VIRTIO_MMIO_QUEUE_USED_LOW, (uint32_t)(upa & 0xFFFFFFFFUL));
+        vio_mmio_w32(mmio_base, VIRTIO_MMIO_QUEUE_USED_HIGH, (uint32_t)((uint64_t)upa >> 32U));
+        vio_mmio_w32(mmio_base, VIRTIO_MMIO_QUEUE_READY, 1U);
+    }
+    vio_mmio_w32(mmio_base, VIRTIO_MMIO_STATUS, st | VIRTIO_STATUS_DRIVER_OK);
+
+    uint16_t seq = 0U;
+
+    /* 1. RESOURCE_CREATE_2D (res_id = 1) */
+    virtio_gpu_res_create_2d_t* c_res = (virtio_gpu_res_create_2d_t*)(void*)cmd_slot;
+    vio_zero(c_res, sizeof(*c_res));
+    c_res->hdr.type    = VIRTIO_GPU_CMD_RESOURCE_CREATE_2D;
+    c_res->resource_id = 1U;
+    c_res->format      = VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM;
+    c_res->width       = width;
+    c_res->height      = height;
+    if (!gpu_submit_cmd(mmio_base, desc, avail, used, &seq, c_res, sizeof(*c_res), resp, aot_notify_fn)) {
+        return false;
+    }
+
+    /* 2. RESOURCE_ATTACH_BACKING */
+    virtio_gpu_attach_backing_t* c_att = (virtio_gpu_attach_backing_t*)(void*)cmd_slot;
+    vio_zero(c_att, sizeof(*c_att));
+    c_att->hdr.type     = VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING;
+    c_att->resource_id  = 1U;
+    c_att->nr_entries   = 1U;
+    c_att->entry.addr   = (uint64_t)(uintptr_t)fb_rgba;
+    c_att->entry.length = width * height * 4U;
+    if (!gpu_submit_cmd(mmio_base, desc, avail, used, &seq, c_att, sizeof(*c_att), resp, aot_notify_fn)) {
+        return false;
+    }
+
+    /* 3. SET_SCANOUT (scanout 0 -> res_id 1) — note headless QEMU may report 0 active scanouts;
+       TRANSFER_TO_HOST_2D validates resource backing either way */
+    virtio_gpu_set_scanout_t* c_scan = (virtio_gpu_set_scanout_t*)(void*)cmd_slot;
+    vio_zero(c_scan, sizeof(*c_scan));
+    c_scan->hdr.type    = VIRTIO_GPU_CMD_SET_SCANOUT;
+    c_scan->r           = (virtio_gpu_rect_t){0U, 0U, width, height};
+    c_scan->scanout_id  = 0U;
+    c_scan->resource_id = 1U;
+    bool scanout_bound =
+        gpu_submit_cmd(mmio_base, desc, avail, used, &seq, c_scan, sizeof(*c_scan), resp, aot_notify_fn);
+
+    /* 4. TRANSFER_TO_HOST_2D */
+    virtio_gpu_transfer_2d_t* c_xfer = (virtio_gpu_transfer_2d_t*)(void*)cmd_slot;
+    vio_zero(c_xfer, sizeof(*c_xfer));
+    c_xfer->hdr.type    = VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D;
+    c_xfer->r           = (virtio_gpu_rect_t){0U, 0U, width, height};
+    c_xfer->offset      = 0ULL;
+    c_xfer->resource_id = 1U;
+    if (!gpu_submit_cmd(mmio_base, desc, avail, used, &seq, c_xfer, sizeof(*c_xfer), resp, aot_notify_fn)) {
+        return false;
+    }
+
+    /* 5. RESOURCE_FLUSH if scanout 0 is active */
+    if (scanout_bound) {
+        virtio_gpu_res_flush_t* c_fl = (virtio_gpu_res_flush_t*)(void*)cmd_slot;
+        vio_zero(c_fl, sizeof(*c_fl));
+        c_fl->hdr.type    = VIRTIO_GPU_CMD_RESOURCE_FLUSH;
+        c_fl->r           = (virtio_gpu_rect_t){0U, 0U, width, height};
+        c_fl->resource_id = 1U;
+        (void)gpu_submit_cmd(mmio_base, desc, avail, used, &seq, c_fl, sizeof(*c_fl), resp, aot_notify_fn);
+    }
+    return true;
+}

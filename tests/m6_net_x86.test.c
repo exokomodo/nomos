@@ -105,7 +105,8 @@ static void test_cross_isa_nir_x86_64_and_host_execution(void) {
     /* 1. Execute `virtio_probe.nir` natively on host CPU (ARM64 Mac locally, x86_64 Xeon/EPYC in CI!) */
     nomos_code_arena_t probe_code;
     CHECK(nomos_aot_mint_wx_host(&probe_nir, &probe_code) == NOMOS_AOT_OK);
-    nomos_virtio_probe_fn_t probe_fn = (nomos_virtio_probe_fn_t)probe_code.rx_base;
+    nomos_virtio_probe_fn_t probe_fn = NULL;
+    memcpy(&probe_fn, &probe_code.rx_base, sizeof(probe_fn));
 
     uint32_t mmio[64];
     memset(mmio, 0, sizeof(mmio));
@@ -141,7 +142,8 @@ static void test_cross_isa_nir_x86_64_and_host_execution(void) {
     nomos_code_arena_t dron_code;
     CHECK(nomos_aot_mint_wx_host(&dm, &dron_code) == NOMOS_AOT_OK);
     typedef int64_t (*vec_fn_t)(const ndron_val_t*);
-    vec_fn_t vec_fn = (vec_fn_t)dron_code.rx_base;
+    vec_fn_t vec_fn = NULL;
+    memcpy(&vec_fn, &dron_code.rx_base, sizeof(vec_fn));
     CHECK(vec_fn(ndron_root(arena)) == (1337 + 2027));
     nomos_aot_free_code_arena(&dron_code);
 #endif

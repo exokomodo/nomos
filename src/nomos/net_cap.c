@@ -208,10 +208,11 @@ nomos_netd_authorize_dron(const nomos_netd_t* netd, nomos_net_cap_t net_cap, con
         return NOMOS_ERR_INVALID_DRON;
     }
 
-    uint32_t ip   = nomos_ipv4_pack((uint8_t)ndron_list_get(ip_v, 0U)->as.i64,
-                                    (uint8_t)ndron_list_get(ip_v, 1U)->as.i64,
-                                    (uint8_t)ndron_list_get(ip_v, 2U)->as.i64,
-                                    (uint8_t)ndron_list_get(ip_v, 3U)->as.i64);
+    uint8_t  o0   = (uint8_t)ndron_list_get(ip_v, 0U)->as.i64;
+    uint8_t  o1   = (uint8_t)ndron_list_get(ip_v, 1U)->as.i64;
+    uint8_t  o2   = (uint8_t)ndron_list_get(ip_v, 2U)->as.i64;
+    uint8_t  o3   = (uint8_t)ndron_list_get(ip_v, 3U)->as.i64;
+    uint32_t ip   = nomos_ipv4_pack(o0, o1, o2, o3);
     int64_t  port = port_v->as.i64;
 
     uint32_t    plen      = 0U;

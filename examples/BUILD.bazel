@@ -1,0 +1,9 @@
+load("@rules_cc//cc:defs.bzl", "cc_binary")
+load("//:defs.bzl", "NOMOS_COPTS")
+
+cc_binary(
+    name = "demo",
+    srcs = ["demo/main.c"],
+    copts = NOMOS_COPTS,
+    deps = ["//:nomos"],
+)

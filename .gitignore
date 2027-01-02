@@ -43,3 +43,7 @@
 
 # Bazel
 /bazel-*
+
+# Python
+__pycache__/
+*.py[cod]

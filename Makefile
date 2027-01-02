@@ -58,31 +58,51 @@ endif
 build: ## Build all host libraries, examples, and tests via Bazel
 	bazel build --config=$(CONFIG) //...
 
+KERNEL_SRCS := \
+	kernel/kmain.c \
+	kernel/kstring.c \
+	kernel/uart_pl011.c \
+	kernel/mmu_arm64.c \
+	kernel/kthread.c \
+	kernel/trap_gic_arm64.c \
+	kernel/blk_persist.c \
+	kernel/term_repl.c \
+	kernel/desktop_session.c \
+	$(sort $(wildcard src/nomos/*.c))
+
+KERNEL_CFLAGS := \
+	-target aarch64-none-elf \
+	-std=c2x \
+	-O2 \
+	-DNOMOS_FREESTANDING=1 \
+	-ffreestanding \
+	-fno-builtin \
+	-fno-stack-protector \
+	-fno-common \
+	-fno-jump-tables \
+	-fno-vectorize \
+	-fno-slp-vectorize \
+	-mstrict-align \
+	-fPIE \
+	-fvisibility=hidden \
+	-include kernel/kvis.h \
+	-Wall \
+	-Wextra \
+	-Wpedantic \
+	-Werror \
+	-Iinclude \
+	-Ikernel
+
+KERNEL_OBJS := $(foreach s,$(KERNEL_SRCS),build/obj/$(notdir $(s:.c=.o)))
+
 .PHONY: kernel
-kernel: ## Cross-compile freestanding aarch64 microkernel Image and UEFI BOOTAA64.EFI
-	mkdir -p build/esp/EFI/BOOT
-	"$(LLVM_CLANG)" \
-		-target aarch64-none-elf \
-		-std=c2x \
-		-O2 \
-		-ffreestanding \
-		-fno-builtin \
-		-fno-stack-protector \
-		-fno-common \
-		-fno-jump-tables \
-		-fno-vectorize \
-		-fno-slp-vectorize \
-		-mstrict-align \
-		-fPIE \
-		-fvisibility=hidden \
-		-Wall \
-		-Wextra \
-		-Wpedantic \
-		-Werror \
-		-Iinclude \
-		-c kernel/kmain.c \
-		-o build/kernel.o
-	python3 kernel/pack_image.py build/kernel.o build/nomos-arm64.img build/BOOTAA64.EFI build/disk.img
+kernel: ## Cross-compile freestanding aarch64 semantic modules and link Image + BOOTAA64.EFI
+	rm -rf build/obj
+	mkdir -p build/obj build/esp/EFI/BOOT
+	for src in $(KERNEL_SRCS); do \
+		"$(LLVM_CLANG)" $(KERNEL_CFLAGS) -c "$$src" -o "build/obj/$$(basename "$${src%.c}").o"; \
+	done
+	python3 kernel/pack_image.py build/nomos-arm64.img build/BOOTAA64.EFI build/disk.img $(KERNEL_OBJS)
 	cp build/BOOTAA64.EFI build/esp/EFI/BOOT/BOOTAA64.EFI
 
 ifeq ($(UNAME_S),Darwin)

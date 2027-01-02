@@ -35,10 +35,21 @@ typedef struct nomos_code_arena {
 nomos_aot_status_t
 nomos_aot_compile_arm64(const nir_module_t* m, uint8_t* code_buf, size_t code_capacity, size_t* code_bytes_out);
 
+/* Emits ARM64 machine words lowering `nir.sys.*` directly to bare-metal `svc #0` traps */
+nomos_aot_status_t
+nomos_aot_compile_arm64_el0(const nir_module_t* m, uint8_t* code_buf, size_t code_capacity, size_t* code_bytes_out);
+
 /* Compiles verified NIR and mints a strict W^X (PROT_READ | PROT_EXEC) CodeArena */
 nomos_aot_status_t nomos_aot_mint_wx_arm64(const nir_module_t* m, nomos_code_arena_t* arena_out);
 
 void nomos_aot_free_code_arena(nomos_code_arena_t* arena);
+
+#ifndef NOMOS_FREESTANDING
+typedef uint64_t (*nomos_aot_syscall_fn_t)(void* ctx, uint64_t sysno, uint64_t arg0, uint64_t arg1, uint64_t arg2);
+
+void     nomos_aot_set_host_syscall_handler(nomos_aot_syscall_fn_t fn, void* ctx);
+uint64_t nomos_aot_dispatch_host_syscall(uint64_t sysno, uint64_t arg0, uint64_t arg1, uint64_t arg2);
+#endif
 
 #ifdef __cplusplus
 }

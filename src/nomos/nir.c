@@ -218,6 +218,51 @@ nir_status_t nir_emit_hw_mmio_store32(nir_module_t* m, uint16_t hw_cap_val, uint
     return push_inst(m, inst, false, NULL);
 }
 
+nir_status_t nir_emit_sys_arena_create(nir_module_t* m, uint16_t* cap_out) {
+    nir_inst_t inst = {.op = (uint8_t)NIR_OP_SYS_ARENA_CREATE, .type = (uint8_t)NIR_TY_CAP};
+    return push_inst(m, inst, true, cap_out);
+}
+
+nir_status_t nir_emit_sys_arena_map(nir_module_t* m, uint16_t arena_cap, uint16_t writable_i64, uint16_t* ptr_out) {
+    nir_inst_t inst = {
+        .op   = (uint8_t)NIR_OP_SYS_ARENA_MAP,
+        .type = (uint8_t)NIR_TY_PTR,
+        .src0 = arena_cap,
+        .src1 = writable_i64,
+    };
+    return push_inst(m, inst, true, ptr_out);
+}
+
+nir_status_t nir_emit_sys_arena_seal(nir_module_t* m, uint16_t arena_cap, uint16_t* ro_cap_out) {
+    nir_inst_t inst = {
+        .op   = (uint8_t)NIR_OP_SYS_ARENA_SEAL,
+        .type = (uint8_t)NIR_TY_CAP,
+        .src0 = arena_cap,
+    };
+    return push_inst(m, inst, true, ro_cap_out);
+}
+
+nir_status_t nir_emit_sys_chan_send(
+    nir_module_t* m, uint16_t ep_cap, uint16_t arena_cap, uint16_t xfer_mode_i64, uint16_t* status_out) {
+    nir_inst_t inst = {
+        .op   = (uint8_t)NIR_OP_SYS_CHAN_SEND,
+        .type = (uint8_t)NIR_TY_I64,
+        .src0 = ep_cap,
+        .src1 = arena_cap,
+        .src2 = xfer_mode_i64,
+    };
+    return push_inst(m, inst, true, status_out);
+}
+
+nir_status_t nir_emit_sys_chan_recv(nir_module_t* m, uint16_t ep_cap, uint16_t* arena_cap_out) {
+    nir_inst_t inst = {
+        .op   = (uint8_t)NIR_OP_SYS_CHAN_RECV,
+        .type = (uint8_t)NIR_TY_CAP,
+        .src0 = ep_cap,
+    };
+    return push_inst(m, inst, true, arena_cap_out);
+}
+
 nir_status_t nir_emit_br(nir_module_t* m, uint16_t target_block) {
     nir_inst_t inst = {.op = (uint8_t)NIR_OP_BR, .type = (uint8_t)NIR_TY_VOID, .aux = target_block};
     return push_inst(m, inst, false, NULL);
@@ -450,6 +495,37 @@ nir_status_t nir_verify(const nir_module_t* m, uint32_t* bad_inst_index_out) {
             }
             REQUIRE_VAL(in->src0, NIR_TY_CAP);
             REQUIRE_VAL(in->src1, NIR_TY_I64);
+            REQUIRE_VAL(in->src2, NIR_TY_I64);
+            break;
+
+        case NIR_OP_SYS_ARENA_CREATE:
+            if (in->type != (uint8_t)NIR_TY_CAP) {
+                FAIL(NIR_ERR_TYPE_MISMATCH);
+            }
+            break;
+
+        case NIR_OP_SYS_ARENA_MAP:
+            if (in->type != (uint8_t)NIR_TY_PTR) {
+                FAIL(NIR_ERR_TYPE_MISMATCH);
+            }
+            REQUIRE_VAL(in->src0, NIR_TY_CAP);
+            REQUIRE_VAL(in->src1, NIR_TY_I64);
+            break;
+
+        case NIR_OP_SYS_ARENA_SEAL:
+        case NIR_OP_SYS_CHAN_RECV:
+            if (in->type != (uint8_t)NIR_TY_CAP) {
+                FAIL(NIR_ERR_TYPE_MISMATCH);
+            }
+            REQUIRE_VAL(in->src0, NIR_TY_CAP);
+            break;
+
+        case NIR_OP_SYS_CHAN_SEND:
+            if (in->type != (uint8_t)NIR_TY_I64) {
+                FAIL(NIR_ERR_TYPE_MISMATCH);
+            }
+            REQUIRE_VAL(in->src0, NIR_TY_CAP);
+            REQUIRE_VAL(in->src1, NIR_TY_CAP);
             REQUIRE_VAL(in->src2, NIR_TY_I64);
             break;
 

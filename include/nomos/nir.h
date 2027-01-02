@@ -33,6 +33,13 @@ extern "C" {
 #define NIR_MOD_DEFAULT 0U
 #define NIR_MOD_DRIVER (1U << 0)
 
+/* Verified capability syscall IDs (`nir.sys.*` -> `svc #0` / AOT syscall gate) */
+#define NOMOS_SYS_ARENA_CREATE 10ULL
+#define NOMOS_SYS_ARENA_MAP 11ULL
+#define NOMOS_SYS_ARENA_SEAL 12ULL
+#define NOMOS_SYS_CHAN_SEND 13ULL
+#define NOMOS_SYS_CHAN_RECV 14ULL
+
 typedef enum nir_type {
     NIR_TY_VOID = 0,
     NIR_TY_I64  = 1,
@@ -78,6 +85,13 @@ typedef enum nir_op {
     NIR_OP_BR     = 26,
     NIR_OP_CONDBR = 27,
     NIR_OP_RET    = 28,
+
+    /* Milestone M13: Verified capability syscall intrinsics (`nir.sys.*` -> `EL0` `svc #0`) */
+    NIR_OP_SYS_ARENA_CREATE = 29, /* () -> CAP */
+    NIR_OP_SYS_ARENA_MAP    = 30, /* (cap: CAP, writable: I64) -> PTR */
+    NIR_OP_SYS_ARENA_SEAL   = 31, /* (cap: CAP) -> CAP */
+    NIR_OP_SYS_CHAN_SEND    = 32, /* (ep: CAP, arena: CAP, mode: I64) -> I64 */
+    NIR_OP_SYS_CHAN_RECV    = 33, /* (ep: CAP) -> CAP */
 } nir_op_t;
 
 typedef enum nir_status {
@@ -146,6 +160,13 @@ nir_status_t nir_emit_dron_rel_ptr(nir_module_t* m, uint16_t slot_ptr, uint16_t*
 nir_status_t nir_emit_cap_rights(nir_module_t* m, uint16_t cap_val, uint16_t* rights_out);
 nir_status_t nir_emit_hw_mmio_load32(nir_module_t* m, uint16_t hw_cap_val, uint16_t reg_off_val, uint16_t* val_out);
 nir_status_t nir_emit_hw_mmio_store32(nir_module_t* m, uint16_t hw_cap_val, uint16_t reg_off_val, uint16_t val);
+
+nir_status_t nir_emit_sys_arena_create(nir_module_t* m, uint16_t* cap_out);
+nir_status_t nir_emit_sys_arena_map(nir_module_t* m, uint16_t arena_cap, uint16_t writable_i64, uint16_t* ptr_out);
+nir_status_t nir_emit_sys_arena_seal(nir_module_t* m, uint16_t arena_cap, uint16_t* ro_cap_out);
+nir_status_t nir_emit_sys_chan_send(
+    nir_module_t* m, uint16_t ep_cap, uint16_t arena_cap, uint16_t xfer_mode_i64, uint16_t* status_out);
+nir_status_t nir_emit_sys_chan_recv(nir_module_t* m, uint16_t ep_cap, uint16_t* arena_cap_out);
 
 nir_status_t nir_emit_br(nir_module_t* m, uint16_t target_block);
 nir_status_t nir_emit_condbr(nir_module_t* m, uint16_t cond_val, uint16_t true_block, uint16_t false_block);

@@ -18,8 +18,11 @@ nomos_virtio_input_dev_t g_input_devs[NOMOS_MAX_INPUT_DEVS] __attribute__((align
 nomos_hid_state_t        g_hid __attribute__((aligned(16)));
 nomos_el0_vas_t          g_el0_vas_app __attribute__((aligned(4096)));
 nomos_el0_vas_t          g_el0_vas_pkg __attribute__((aligned(4096)));
+nomos_el0_vas_t          g_el0_vas_ipc_tx __attribute__((aligned(4096)));
+nomos_el0_vas_t          g_el0_vas_ipc_rx __attribute__((aligned(4096)));
 uint32_t                 g_desktop_fb[NOMOS_DESKTOP_W * NOMOS_DESKTOP_H] __attribute__((aligned(4096)));
 kernel_el0_pkg_ctx_t     g_el0_pkg_ctx;
+kernel_el0_ipc_ctx_t     g_el0_ipc_ctx;
 kernel_blk_ctx_t         g_blk_ctx;
 nomos_blk_io_t           g_blk_io;
 

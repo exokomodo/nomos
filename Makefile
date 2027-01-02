@@ -100,7 +100,7 @@ kernel: ## Cross-compile freestanding aarch64 semantic modules and link Image + 
 	rm -rf build/obj
 	mkdir -p build/obj build/esp/EFI/BOOT
 	for src in $(KERNEL_SRCS); do \
-		"$(LLVM_CLANG)" $(KERNEL_CFLAGS) -c "$$src" -o "build/obj/$$(basename "$${src%.c}").o"; \
+		"$(LLVM_CLANG)" $(KERNEL_CFLAGS) -c "$$src" -o "build/obj/$$(basename "$${src%.c}").o" || exit 1; \
 	done
 	python3 kernel/pack_image.py build/nomos-arm64.img build/BOOTAA64.EFI build/disk.img $(KERNEL_OBJS)
 	cp build/BOOTAA64.EFI build/esp/EFI/BOOT/BOOTAA64.EFI

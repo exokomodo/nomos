@@ -205,6 +205,112 @@ void run_el0_live_sandbox_demo(uintptr_t el0_code_arena,
     uart_putc('\n');
 }
 
+bool run_el0_cross_asid_ipc_demo(int64_t seed, int64_t* sum_out, uint64_t* uaf_ec_out, bool log_to_term) {
+    static const char C23_PRODUCER[] = "long el0_tx_send(cap_t tx_ep, long seed) {\n"
+                                       "  cap_t a = sys_arena_create();\n"
+                                       "  long* p = sys_arena_map(a, 1);\n"
+                                       "  p[0] = seed * 10;\n"
+                                       "  p[1] = seed + 7;\n"
+                                       "  return sys_chan_send(tx_ep, a, 1);\n"
+                                       "}";
+
+    static const char SCM_CONSUMER[] = "(define (el0-rx-recv (rx-ep :cap))\n"
+                                       "  (let* ((a (sys-chan-recv rx-ep))\n"
+                                       "         (p (sys-arena-map a 0)))\n"
+                                       "    (+ (load-i64 p 0) (load-i64 p 8))))";
+
+    static const char C23_ROGUE_UAF[] = "long el0_rogue_uaf(cap_t tx_ep) {\n"
+                                        "  cap_t a = sys_arena_create();\n"
+                                        "  long* p = sys_arena_map(a, 1);\n"
+                                        "  p[0] = 999;\n"
+                                        "  long st = sys_chan_send(tx_ep, a, 1);\n"
+                                        "  return p[0] + st;\n"
+                                        "}";
+
+    nir_module_t tx_mod;
+    nir_module_t rx_mod;
+    nir_module_t uaf_mod;
+    if (nomos_c2nir_compile(C23_PRODUCER, k_strlen(C23_PRODUCER), &tx_mod, NULL, 0U, NULL) != NOMOS_LANG_OK ||
+        nomos_scm2nir_compile(SCM_CONSUMER, k_strlen(SCM_CONSUMER), &rx_mod, NULL, 0U, NULL) != NOMOS_LANG_OK ||
+        nomos_c2nir_compile(C23_ROGUE_UAF, k_strlen(C23_ROGUE_UAF), &uaf_mod, NULL, 0U, NULL) != NOMOS_LANG_OK) {
+        return false;
+    }
+
+    /* 1. Producer Process (`ASID=3`, C23) creates & maps 16KB Arena via `svc #0` and `MOVE`s it across Channel! */
+    compilerd_mint_el0_code_arena(&tx_mod, &g_el0_vas_ipc_tx, g_el0_ipc_ctx.tx_code_arena, NULL);
+    nomos_el0_result_t tx_res = nomos_arch_exec_el0(&g_el0_vas_ipc_tx,
+                                                    g_el0_ipc_ctx.tx_code_arena,
+                                                    g_el0_ipc_ctx.tx_stack_arena,
+                                                    g_el0_ipc_ctx.tx_ep,
+                                                    (uint64_t)seed);
+    if (tx_res.faulted || tx_res.return_val != 0ULL) {
+        return false;
+    }
+
+    /* 2. Consumer Process (`ASID=4`, Scheme) receives moved Arena via `svc #0` & maps zero-copy RO! */
+    compilerd_mint_el0_code_arena(&rx_mod, &g_el0_vas_ipc_rx, g_el0_ipc_ctx.rx_code_arena, NULL);
+    nomos_el0_result_t rx_res = nomos_arch_exec_el0(
+        &g_el0_vas_ipc_rx, g_el0_ipc_ctx.rx_code_arena, g_el0_ipc_ctx.rx_stack_arena, g_el0_ipc_ctx.rx_ep, 0ULL);
+
+    /* Reclaim received Arena capability slots from `rx_pid` so repeated runs never leak physical Arenas */
+    for (uint32_t s = 1U; s < NOMOS_CSPACE_SLOTS; ++s) {
+        const nomos_cspace_entry_t* ce = &g_kernel.procs[g_el0_ipc_ctx.rx_pid].cspace[s];
+        if (ce->obj_kind == (uint8_t)NOMOS_KOBJ_ARENA) {
+            nomos_cap_t ac = nomos_cap_make(s, ce->generation, ce->rights);
+            void*       pa = NULL;
+            if (nomos_sys_arena_map(&g_kernel, g_el0_ipc_ctx.rx_pid, ac, false, &pa) == NOMOS_OK && pa != NULL) {
+                (void)nomos_el0_vas_map_16k_arena(&g_el0_vas_ipc_rx, (uintptr_t)pa, false, false, false, false);
+            }
+            (void)nomos_sys_cap_drop(&g_kernel, g_el0_ipc_ctx.rx_pid, ac);
+        }
+    }
+
+    if (rx_res.faulted) {
+        return false;
+    }
+
+    /* 3. Rogue Use-After-Move in `ASID=3`: reading `p[0]` after `sys_chan_send(MOVE)` traps with EC=0x24! */
+    compilerd_mint_el0_code_arena(&uaf_mod, &g_el0_vas_ipc_tx, g_el0_ipc_ctx.tx_code_arena, NULL);
+    nomos_el0_result_t uaf_res = nomos_arch_exec_el0(
+        &g_el0_vas_ipc_tx, g_el0_ipc_ctx.tx_code_arena, g_el0_ipc_ctx.tx_stack_arena, g_el0_ipc_ctx.tx_ep, 0ULL);
+
+    nomos_ipc_msg_t drained;
+    if (nomos_sys_chan_recv(&g_kernel, g_el0_ipc_ctx.rx_pid, g_el0_ipc_ctx.rx_ep, &drained) == NOMOS_OK) {
+        (void)nomos_sys_cap_drop(&g_kernel, g_el0_ipc_ctx.rx_pid, drained.arena_cap);
+    }
+
+    if (!uaf_res.faulted || uaf_res.fault_ec != 0x24ULL) {
+        return false;
+    }
+
+    if (sum_out != NULL) {
+        *sum_out = (int64_t)rx_res.return_val;
+    }
+    if (uaf_ec_out != NULL) {
+        *uaf_ec_out = uaf_res.fault_ec;
+    }
+    if (log_to_term) {
+        char m1[140];
+        m1[0] = '\0';
+        k_append_str(m1, sizeof(m1), "[el0-ipc] C23(ASID=3) -> svc#0 MOVE -> Scheme(ASID=4) zero-copy => ");
+        k_append_i64(m1, sizeof(m1), (int64_t)rx_res.return_val);
+        term_println(m1);
+        uart_puts(m1);
+        uart_putc('\n');
+
+        char m2[140];
+        m2[0] = '\0';
+        k_append_str(m2, sizeof(m2), "[el0-ipc] Contained ASID=3 Use-After-Move L3 fault! EC=");
+        k_append_hex32(m2, sizeof(m2), (uint32_t)uaf_res.fault_ec);
+        k_append_str(m2, sizeof(m2), " FAR=");
+        k_append_hex32(m2, sizeof(m2), (uint32_t)uaf_res.fault_far);
+        term_println(m2);
+        uart_puts(m2);
+        uart_putc('\n');
+    }
+    return true;
+}
+
 bool compile_and_run_bred_el0(int64_t arg_x0, int64_t* result_out, char* status_buf, size_t status_cap) {
     static char src_buf[4096];
     size_t      src_len = nomos_bred_to_string(&g_bred, src_buf, sizeof(src_buf));
@@ -369,7 +475,11 @@ void exec_interactive_nsh_command(const char*       raw_line,
     if (k_streq(raw_line, "help")) {
         term_println("Direct packages: fib-c23 12  |  persist-cube 9  |  bred_live 12  |  100 | tri-scm");
         term_println("Compile & save:  compile-c 'sq \"long sq(long x) { return x * x; }\"  ->  sq 15");
-        term_println("Workspaces/WM:   ws 1..4 (or F1..F4)  |  tile / float (or F5)  |  save-store  |  poweroff");
+        term_println("Workspaces/EL0:  ws 1..4  |  tile / float  |  el0-ipc  |  save-store  |  poweroff");
+        return;
+    }
+    if (k_streq(raw_line, "el0-ipc")) {
+        (void)run_el0_cross_asid_ipc_demo(42, NULL, NULL, true);
         return;
     }
     if (k_streq(raw_line, "tile")) {

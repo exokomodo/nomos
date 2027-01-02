@@ -30,6 +30,8 @@ void run_el0_live_sandbox_demo(uintptr_t el0_code_arena,
                                uintptr_t el0_ro_dron_arena,
                                uintptr_t el0_peer_arena);
 
+bool run_el0_cross_asid_ipc_demo(int64_t seed, int64_t* sum_out, uint64_t* uaf_ec_out, bool log_to_term);
+
 bool compile_and_run_bred_el0(int64_t arg_x0, int64_t* result_out, char* status_buf, size_t status_cap);
 
 void ai_agent_auto_tune_studio(uint32_t       agent_pid,

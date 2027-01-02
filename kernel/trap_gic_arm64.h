@@ -91,6 +91,6 @@ void     nomos_irq_handler_c(nomos_trap_frame_t* frame);
 void     nomos_arch_init_gic_timer(uint64_t timer_hz, uint32_t tick_hz);
 
 nomos_el0_result_t nomos_arch_exec_el0(
-    const nomos_el0_vas_t* vas, uintptr_t code_entry_va, uintptr_t stack_arena_16k, uint64_t arg0, uint64_t arg1);
+    nomos_el0_vas_t* vas, uintptr_t code_entry_va, uintptr_t stack_arena_16k, uint64_t arg0, uint64_t arg1);
 
 #endif /* NOMOS_KERNEL_TRAP_GIC_ARM64_H */

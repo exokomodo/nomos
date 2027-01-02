@@ -18,6 +18,47 @@ typedef int64_t (*fn1_i64_t)(int64_t);
 typedef int64_t (*fn2_ptr_i64_t)(int64_t*, int64_t);
 typedef int64_t (*fn1_dron_t)(const void*);
 typedef int64_t (*fn1_mmio_t)(uintptr_t);
+typedef int64_t (*fn2_cap_i64_t)(nomos_cap_t, int64_t);
+typedef int64_t (*fn1_cap_t)(nomos_cap_t);
+
+static uint8_t g_m13_slabs[16U * NDRON_ARENA_QUANTUM] __attribute__((aligned(NDRON_ARENA_QUANTUM)));
+
+typedef struct host_sys_ctx {
+    nomos_kernel_t* kernel;
+    uint32_t        active_pid;
+} host_sys_ctx_t;
+
+static uint64_t host_nir_syscall_bridge(void* ctx, uint64_t sysno, uint64_t a0, uint64_t a1, uint64_t a2) {
+    host_sys_ctx_t* h   = (host_sys_ctx_t*)ctx;
+    uint32_t        pid = h->active_pid;
+    switch (sysno) {
+    case NOMOS_SYS_ARENA_CREATE: {
+        nomos_cap_t cap = NOMOS_CAP_INVALID;
+        void*       pa  = NULL;
+        return (nomos_sys_arena_create(h->kernel, pid, &cap, &pa) == NOMOS_OK) ? cap : NOMOS_CAP_INVALID;
+    }
+    case NOMOS_SYS_ARENA_MAP: {
+        void* pa = NULL;
+        return (nomos_sys_arena_map(h->kernel, pid, (nomos_cap_t)a0, a1 != 0ULL, &pa) == NOMOS_OK)
+                   ? (uint64_t)(uintptr_t)pa
+                   : 0ULL;
+    }
+    case NOMOS_SYS_ARENA_SEAL: {
+        nomos_cap_t cap = (nomos_cap_t)a0;
+        return (nomos_sys_arena_seal(h->kernel, pid, &cap) == NOMOS_OK) ? cap : NOMOS_CAP_INVALID;
+    }
+    case NOMOS_SYS_CHAN_SEND:
+        return (uint64_t)(int64_t)nomos_sys_chan_send(
+            h->kernel, pid, (nomos_cap_t)a0, (nomos_cap_t)a1, (nomos_xfer_mode_t)a2, NULL, 0U);
+    case NOMOS_SYS_CHAN_RECV: {
+        nomos_ipc_msg_t msg;
+        return (nomos_sys_chan_recv(h->kernel, pid, (nomos_cap_t)a0, &msg) == NOMOS_OK) ? msg.arena_cap
+                                                                                        : NOMOS_CAP_INVALID;
+    }
+    default:
+        return UINT64_MAX;
+    }
+}
 
 int main(void) {
     /* 1. Compile C23 iterative Fibonacci (`while` + locals + mutated param) -> .nir -> AOT arm64 & x86_64! */
@@ -145,6 +186,69 @@ int main(void) {
     CHECK(drv_fn((uintptr_t)fake_mmio) == 0);
     nomos_aot_free_code_arena(&drv_code);
 
-    printf("All M9 C23 & R7RS Scheme -> NIR bytecode compiler + ^Package W^X AOT tests passed.\n");
+    /* 6. M13: C23 Producer -> Scheme Consumer Zero-Copy Arena `move` via Verified `nir.sys.*` Syscalls! */
+    static const char C23_IPC_TX[] = "long ipc_tx(cap_t tx_ep, long seed) {\n"
+                                     "    cap_t a = sys_arena_create();\n"
+                                     "    long* p = sys_arena_map(a, 1);\n"
+                                     "    p[0] = seed * 100;\n"
+                                     "    p[1] = seed + 9;\n"
+                                     "    return sys_chan_send(tx_ep, a, 1);\n"
+                                     "}\n";
+    static const char SCM_IPC_RX[] = "(define (ipc-rx (rx-ep :cap))\n"
+                                     "  (let* ((a (sys-chan-recv rx-ep))\n"
+                                     "         (p (sys-arena-map a 0)))\n"
+                                     "    (+ (load-i64 p 0) (load-i64 p 8))))\n";
+
+    /* Forging an integer into `sys_chan_send` is statically rejected! */
+    static const char C23_BAD_SEND[] = "long bad_tx(cap_t ep) { return sys_chan_send(ep, 99, 1); }";
+    CHECK(nomos_c2nir_compile(C23_BAD_SEND, strlen(C23_BAD_SEND), &bad_mod, NULL, 0U, &diag) != NOMOS_LANG_OK);
+
+    nir_module_t tx_mod;
+    nir_module_t rx_mod;
+    CHECK(nomos_c2nir_compile(C23_IPC_TX, strlen(C23_IPC_TX), &tx_mod, NULL, 0U, &diag) == NOMOS_LANG_OK);
+    CHECK(nomos_scm2nir_compile(SCM_IPC_RX, strlen(SCM_IPC_RX), &rx_mod, NULL, 0U, &diag) == NOMOS_LANG_OK);
+
+    /* Verify bare-metal `nomos_aot_compile_arm64_el0` emits literal `svc #0` (`0xD4000001U`) traps! */
+    CHECK(nomos_aot_compile_arm64_el0(&tx_mod, a64_buf, sizeof(a64_buf), &a64_len) == NOMOS_AOT_OK);
+    CHECK(nomos_aot_compile_x86_64(&tx_mod, x64_buf, sizeof(x64_buf), &x64_len) == NOMOS_AOT_OK);
+    uint32_t        svc_cnt = 0U;
+    const uint32_t* a64_wds = (const uint32_t*)(const void*)a64_buf;
+    for (size_t w = 0U; w < a64_len / 4U; ++w) {
+        if (a64_wds[w] == 0xD4000001U) {
+            svc_cnt++;
+        }
+    }
+    CHECK(svc_cnt == 3U); /* sys_arena_create + sys_arena_map + sys_chan_send */
+
+    /* Execute both AOT-compiled `W^X` modules across two isolated kernel CSpaces! */
+    nomos_kernel_t k;
+    uint32_t       init_pid = 0U, tx_pid = 0U, rx_pid = 0U;
+    CHECK(nomos_kernel_init(&k, g_m13_slabs, 16U, &init_pid) == NOMOS_OK);
+    CHECK(nomos_sys_spawn(&k, init_pid, "tx", NOMOS_CAP_INVALID, NOMOS_XFER_MOVE, &tx_pid, NULL, NULL) == NOMOS_OK);
+    CHECK(nomos_sys_spawn(&k, init_pid, "rx", NOMOS_CAP_INVALID, NOMOS_XFER_MOVE, &rx_pid, NULL, NULL) == NOMOS_OK);
+    nomos_cap_t tx_ep = 0, ch_b = 0, rx_ep = 0;
+    CHECK(nomos_sys_chan_create(&k, tx_pid, 4U, &tx_ep, &ch_b) == NOMOS_OK);
+    CHECK(nomos_sys_chan_grant_ep(&k, tx_pid, ch_b, rx_pid, &rx_ep) == NOMOS_OK);
+
+    host_sys_ctx_t hctx = {.kernel = &k, .active_pid = tx_pid};
+    nomos_aot_set_host_syscall_handler(host_nir_syscall_bridge, &hctx);
+
+    nomos_code_arena_t tx_code, rx_code;
+    CHECK(nomos_aot_mint_wx_host(&tx_mod, &tx_code) == NOMOS_AOT_OK);
+    CHECK(nomos_aot_mint_wx_host(&rx_mod, &rx_code) == NOMOS_AOT_OK);
+    fn2_cap_i64_t tx_fn = NULL;
+    fn1_cap_t     rx_fn = NULL;
+    memcpy(&tx_fn, &tx_code.rx_base, sizeof(tx_fn));
+    memcpy(&rx_fn, &rx_code.rx_base, sizeof(rx_fn));
+
+    CHECK(tx_fn(tx_ep, 7) == 0);
+    hctx.active_pid = rx_pid;
+    CHECK(rx_fn(rx_ep) == (700 + 16));
+
+    nomos_aot_free_code_arena(&tx_code);
+    nomos_aot_free_code_arena(&rx_code);
+    nomos_aot_set_host_syscall_handler(NULL, NULL);
+
+    printf("All M9/M13 C23 & R7RS Scheme -> NIR compiler, ^Package, and nir.sys.* capability IPC tests passed.\n");
     return 0;
 }

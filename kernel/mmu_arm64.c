@@ -128,9 +128,33 @@ bool nomos_arch_protect_16k_arena(uintptr_t addr_16k, bool readable, bool writab
     return true;
 }
 
+static int el0_vas_ensure_l3_table(nomos_el0_vas_t* vas, uint32_t l2_idx) {
+    for (uint8_t t = 0U; t < vas->l3_count; ++t) {
+        if (vas->l3_l2_indices[t] == (uint16_t)l2_idx) {
+            return (int)t;
+        }
+    }
+    if (vas->l3_count >= NOMOS_EL0_MAX_L3_TABLES || l2_idx >= 512U) {
+        return -1;
+    }
+    uint8_t   t           = vas->l3_count++;
+    uintptr_t l2_base     = 0x40000000UL + ((uintptr_t)l2_idx << 21U);
+    vas->l3_l2_indices[t] = (uint16_t)l2_idx;
+    for (size_t p = 0U; p < 512U; ++p) {
+        uint64_t pa_4k       = (uint64_t)l2_base + ((uint64_t)p << 12U);
+        vas->l3_tables[t][p] = pa_4k | ARM64_PTE_VALID | ARM64_PTE_PAGE | ARM64_PTE_ATTR_NORMAL | ARM64_PTE_AP_RW_EL1 |
+                               ARM64_PTE_SH_INNER | ARM64_PTE_AF | ARM64_PTE_NG | ARM64_PTE_UXN;
+    }
+    dcache_clean_inval_range(vas->l3_tables[t], sizeof(vas->l3_tables[t]));
+    vas->l2_ram[l2_idx] = ((uint64_t)(uintptr_t)vas->l3_tables[t]) | ARM64_PTE_VALID | ARM64_PTE_TABLE;
+    dcache_clean_inval_range(&vas->l2_ram[l2_idx], sizeof(uint64_t));
+    return (int)t;
+}
+
 void nomos_el0_vas_init(nomos_el0_vas_t* vas, uint16_t asid, uint32_t owner_pid) {
     vas->asid      = (uint16_t)(asid & 0xFFU);
     vas->owner_pid = owner_pid;
+    vas->l3_count  = 0U;
 
     for (size_t i = 0U; i < 512U; ++i) {
         vas->l1[i]     = 0ULL;
@@ -142,34 +166,33 @@ void nomos_el0_vas_init(nomos_el0_vas_t* vas, uint16_t asid, uint32_t owner_pid)
                  ARM64_PTE_NG | ARM64_PTE_XN;
     vas->l1[1] = ((uint64_t)(uintptr_t)vas->l2_ram) | ARM64_PTE_VALID | ARM64_PTE_TABLE;
 
-    for (size_t p = 0U; p < 512U; ++p) {
-        uint64_t pa_4k    = (uint64_t)g_fine_l2_base + ((uint64_t)p << 12U);
-        vas->l3_arenas[p] = pa_4k | ARM64_PTE_VALID | ARM64_PTE_PAGE | ARM64_PTE_ATTR_NORMAL | ARM64_PTE_AP_RW_EL1 |
-                            ARM64_PTE_SH_INNER | ARM64_PTE_AF | ARM64_PTE_NG | ARM64_PTE_UXN;
-    }
-    vas->l2_ram[g_fine_l2_index] = ((uint64_t)(uintptr_t)vas->l3_arenas) | ARM64_PTE_VALID | ARM64_PTE_TABLE;
+    (void)el0_vas_ensure_l3_table(vas, g_fine_l2_index);
 
     dcache_clean_inval_range(vas->l1, sizeof(vas->l1));
     dcache_clean_inval_range(vas->l2_ram, sizeof(vas->l2_ram));
-    dcache_clean_inval_range(vas->l3_arenas, sizeof(vas->l3_arenas));
     uint64_t asid_arg = ((uint64_t)vas->asid) << 48U;
     __asm__ volatile("dsb ish; tlbi aside1is, %0; dsb ish; isb" : : "r"(asid_arg) : "memory");
 }
 
 bool nomos_el0_vas_map_16k_arena(
     nomos_el0_vas_t* vas, uintptr_t addr_16k, bool mapped, bool el0_readable, bool el0_writable, bool el0_executable) {
-    if (vas == NULL || (addr_16k & 0x3FFFUL) != 0UL || addr_16k < g_fine_l2_base ||
-        addr_16k + 16384UL > g_fine_l2_base + (2UL << 20U)) {
+    if (vas == NULL || (addr_16k & 0x3FFFUL) != 0UL || addr_16k < 0x40000000UL || addr_16k + 16384UL > 0x80000000UL) {
         return false;
     }
     if (el0_writable && el0_executable) {
         return false;
     }
-    uint32_t first_p = (uint32_t)((addr_16k - g_fine_l2_base) >> 12U);
+    uint32_t  l2_idx  = (uint32_t)((addr_16k - 0x40000000UL) >> 21U);
+    uintptr_t l2_base = 0x40000000UL + ((uintptr_t)l2_idx << 21U);
+    int       t       = el0_vas_ensure_l3_table(vas, l2_idx);
+    if (t < 0) {
+        return false;
+    }
+    uint32_t first_p = (uint32_t)((addr_16k - l2_base) >> 12U);
     for (uint32_t i = 0U; i < 4U; ++i) {
         uintptr_t va = addr_16k + ((uintptr_t)i << 12U);
         if (!mapped) {
-            vas->l3_arenas[first_p + i] = 0ULL;
+            vas->l3_tables[t][first_p + i] = 0ULL;
         } else {
             uint64_t pte = (uint64_t)va | ARM64_PTE_VALID | ARM64_PTE_PAGE | ARM64_PTE_ATTR_NORMAL |
                            ARM64_PTE_SH_INNER | ARM64_PTE_AF | ARM64_PTE_NG;
@@ -182,10 +205,10 @@ bool nomos_el0_vas_map_16k_arena(
             } else {
                 pte |= ARM64_PTE_AP_RO_EL0 | ARM64_PTE_XN;
             }
-            vas->l3_arenas[first_p + i] = pte;
+            vas->l3_tables[t][first_p + i] = pte;
         }
     }
-    dcache_clean_inval_range(&vas->l3_arenas[first_p], 4U * sizeof(uint64_t));
+    dcache_clean_inval_range(&vas->l3_tables[t][first_p], 4U * sizeof(uint64_t));
     uint64_t asid_arg = ((uint64_t)vas->asid) << 48U;
     __asm__ volatile("dsb ish; tlbi aside1is, %0; dsb ish" : : "r"(asid_arg) : "memory");
     if (el0_executable) {

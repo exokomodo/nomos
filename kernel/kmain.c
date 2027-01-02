@@ -17,14 +17,15 @@
 #include "kstring.h"
 #include "kthread.h"
 #include "mmu_arm64.h"
+#include "term_repl.h"
 #include "trap_gic_arm64.h"
 #include "uart_pl011.h"
 
 /* 16 KB-aligned physical Arena slab pool (80 usable slabs + 1 pad slab for UEFI load base) */
 static uint8_t g_phys_arena_pool[81U * NDRON_ARENA_QUANTUM] __attribute__((aligned(NDRON_ARENA_QUANTUM)));
 
-/* 26 x 16 KB fine-grained MMU pool (guarantees >= 12 contiguous 16 KB Arenas in one 2 MB L2 slice) */
-static uint8_t g_fine_mmu_pool[26U * NDRON_ARENA_QUANTUM] __attribute__((aligned(NDRON_ARENA_QUANTUM)));
+/* 34 x 16 KB fine-grained MMU pool (guarantees >= 16 contiguous 16 KB Arenas in one 2 MB L2 slice) */
+static uint8_t g_fine_mmu_pool[34U * NDRON_ARENA_QUANTUM] __attribute__((aligned(NDRON_ARENA_QUANTUM)));
 
 /* 128 KB 16-byte-aligned kernel boot stack */
 uint8_t g_kernel_boot_stack[131072] __attribute__((aligned(16)));
@@ -97,7 +98,7 @@ void nomos_kmain(void) {
     __asm__ volatile("mrs %0, MIDR_EL1" : "=r"(midr));
 
     uart_puts("\n============================================================\n");
-    uart_puts("[NOMOS] Nomos C23 Operating System v0.6.0 (M0-M12 Persistent BLAKE3 OS)\n");
+    uart_puts("[NOMOS] Nomos C23 Operating System v0.6.0 (M0-M13 Persistent BLAKE3 OS)\n");
     uart_puts("[NOMOS] Arch: aarch64 | EL=");
     uart_put_u64((current_el >> 2U) & 3ULL);
     uart_puts(" | MIDR=");
@@ -106,7 +107,7 @@ void nomos_kmain(void) {
 
     const uintptr_t qmask               = (uintptr_t)(NDRON_ARENA_QUANTUM - 1UL);
     uintptr_t       p0                  = ((uintptr_t)g_fine_mmu_pool + qmask) & ~qmask;
-    uintptr_t       fine_base           = ((p0 >> 21U) == ((p0 + 11UL * NDRON_ARENA_QUANTUM - 1UL) >> 21U))
+    uintptr_t       fine_base           = ((p0 >> 21U) == ((p0 + 15UL * NDRON_ARENA_QUANTUM - 1UL) >> 21U))
                                               ? p0
                                               : ((p0 + (2UL << 20U)) & ~((2UL << 20U) - 1UL));
     uintptr_t       code_slot_probe     = fine_base + 0UL * NDRON_ARENA_QUANTUM;
@@ -120,6 +121,10 @@ void nomos_kmain(void) {
     uintptr_t       el0_pkg_stack_arena = fine_base + 8UL * NDRON_ARENA_QUANTUM;
     uintptr_t       el0_pkg_heap_arena  = fine_base + 9UL * NDRON_ARENA_QUANTUM;
     uintptr_t       el0_pkg_guard_arena = fine_base + 10UL * NDRON_ARENA_QUANTUM;
+    uintptr_t       el0_ipc_tx_code     = fine_base + 11UL * NDRON_ARENA_QUANTUM;
+    uintptr_t       el0_ipc_tx_stack    = fine_base + 12UL * NDRON_ARENA_QUANTUM;
+    uintptr_t       el0_ipc_rx_code     = fine_base + 13UL * NDRON_ARENA_QUANTUM;
+    uintptr_t       el0_ipc_rx_stack    = fine_base + 14UL * NDRON_ARENA_QUANTUM;
 
     /* M1: ARMv8 Stage-1 EL1 MMU + VBAR_EL1 + Hardware Fault Isolation + Threads */
     KASSERT(nomos_arch_init_vectors_and_mmu(
@@ -459,6 +464,42 @@ void nomos_kmain(void) {
         uart_puts(" objects, persist-cube(9) @ EL0 => 729\n");
     }
     uart_puts("[NOMOS] M4/M9 nsh + C23/Scheme->NIR @ EL0 (ASID=2) OK: fib-c23(12)+6=150, tri-scm(100)=5050\n");
+
+    /* M13: Cross-ASID (`ASID=3 -> ASID=4`) `EL0 <-> EL0` `svc #0` Capability Arena Move + UAF Trap! */
+    uint32_t    ipc_tx_pid = 0U, ipc_rx_pid = 0U;
+    nomos_cap_t ipc_tx_ep = NOMOS_CAP_INVALID, ipc_ch_b = NOMOS_CAP_INVALID, ipc_rx_ep = NOMOS_CAP_INVALID;
+    KASSERT(nomos_sys_spawn(
+                &g_kernel, init_pid, "el0-ipc-tx", NOMOS_CAP_INVALID, NOMOS_XFER_MOVE, &ipc_tx_pid, NULL, NULL) ==
+                NOMOS_OK,
+            "spawn el0-ipc-tx");
+    KASSERT(nomos_sys_spawn(
+                &g_kernel, init_pid, "el0-ipc-rx", NOMOS_CAP_INVALID, NOMOS_XFER_MOVE, &ipc_rx_pid, NULL, NULL) ==
+                NOMOS_OK,
+            "spawn el0-ipc-rx");
+    KASSERT(nomos_sys_chan_create(&g_kernel, ipc_tx_pid, 4U, &ipc_tx_ep, &ipc_ch_b) == NOMOS_OK, "ipc chan");
+    KASSERT(nomos_sys_chan_grant_ep(&g_kernel, ipc_tx_pid, ipc_ch_b, ipc_rx_pid, &ipc_rx_ep) == NOMOS_OK,
+            "ipc chan grant");
+
+    nomos_el0_vas_init(&g_el0_vas_ipc_tx, 3U, ipc_tx_pid);
+    nomos_el0_vas_init(&g_el0_vas_ipc_rx, 4U, ipc_rx_pid);
+    KASSERT(nomos_el0_vas_map_16k_arena(&g_el0_vas_ipc_tx, el0_ipc_tx_stack, true, true, true, false), "ipc tx stack");
+    KASSERT(nomos_el0_vas_map_16k_arena(&g_el0_vas_ipc_rx, el0_ipc_rx_stack, true, true, true, false), "ipc rx stack");
+    g_el0_ipc_ctx = (kernel_el0_ipc_ctx_t){
+        .tx_pid         = ipc_tx_pid,
+        .rx_pid         = ipc_rx_pid,
+        .tx_ep          = ipc_tx_ep,
+        .rx_ep          = ipc_rx_ep,
+        .tx_code_arena  = el0_ipc_tx_code,
+        .tx_stack_arena = el0_ipc_tx_stack,
+        .rx_code_arena  = el0_ipc_rx_code,
+        .rx_stack_arena = el0_ipc_rx_stack,
+    };
+
+    int64_t  ipc_sum    = 0;
+    uint64_t ipc_uaf_ec = 0ULL;
+    KASSERT(run_el0_cross_asid_ipc_demo(42, &ipc_sum, &ipc_uaf_ec, false) && ipc_sum == 469 && ipc_uaf_ec == 0x24ULL,
+            "M13 EL0<->EL0 Cross-ASID svc#0 capability IPC / UAF trap failed!");
+    uart_puts("[NOMOS] M13 EL0<->EL0 Cross-ASID (ASID=3->4) svc #0 Zero-Copy Arena Move + UAF Trap OK: 420+49=469\n");
 
     nomos_desktop_params_t dp = {
         .t0                  = t0,

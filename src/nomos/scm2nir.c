@@ -741,6 +741,33 @@ static ln_val_t scm_compile_expr(scm_compiler_t* sc, uint16_t expr, bool tail_po
         res.id = ev[2].id;
         return res;
     }
+    if (scm_is_sym(sc, head, "sys-arena-create") && argc == 0U) {
+        nir_emit_sys_arena_create(sc->env.mod, &res.id);
+        res.ty = NIR_TY_CAP;
+        return res;
+    }
+    if (scm_is_sym(sc, head, "sys-arena-map") && argc == 2U && ev[0].ty == NIR_TY_CAP && ev[1].ty == NIR_TY_I64) {
+        nir_emit_sys_arena_map(sc->env.mod, ev[0].id, ev[1].id, &res.id);
+        res.ty          = NIR_TY_PTR;
+        res.elem_stride = 8U;
+        return res;
+    }
+    if (scm_is_sym(sc, head, "sys-arena-seal") && argc == 1U && ev[0].ty == NIR_TY_CAP) {
+        nir_emit_sys_arena_seal(sc->env.mod, ev[0].id, &res.id);
+        res.ty = NIR_TY_CAP;
+        return res;
+    }
+    if (scm_is_sym(sc, head, "sys-chan-send") && argc == 3U && ev[0].ty == NIR_TY_CAP && ev[1].ty == NIR_TY_CAP &&
+        ev[2].ty == NIR_TY_I64) {
+        nir_emit_sys_chan_send(sc->env.mod, ev[0].id, ev[1].id, ev[2].id, &res.id);
+        res.ty = NIR_TY_I64;
+        return res;
+    }
+    if (scm_is_sym(sc, head, "sys-chan-recv") && argc == 1U && ev[0].ty == NIR_TY_CAP) {
+        nir_emit_sys_chan_recv(sc->env.mod, ev[0].id, &res.id);
+        res.ty = NIR_TY_CAP;
+        return res;
+    }
 
     scm_fail(sc, NOMOS_LANG_ERR_UNBOUND, nd->line, "unknown Scheme primitive or mistyped arguments");
     return res;

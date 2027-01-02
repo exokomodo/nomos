@@ -296,7 +296,7 @@ __attribute__((noreturn)) void nomos_desktop_bringup_and_run(const nomos_desktop
     uart_puts("B) OK\n");
 
     uint64_t elapsed_ticks = nomos_arch_timer_ticks() - p->t0;
-    uart_puts("[NOMOS] SELF-TEST PASS: M0-M12 Full OS Stack Verified (");
+    uart_puts("[NOMOS] SELF-TEST PASS: M0-M13 Full OS Stack Verified (");
     uart_put_u64(elapsed_ticks);
     uart_puts(" ticks)\n");
 

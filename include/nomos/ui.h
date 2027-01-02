@@ -25,12 +25,18 @@ extern "C" {
  */
 
 #define NOMOS_SPIRV_MAGIC 0x07230203U
-#define NOMOS_UI_MAX_WIDGETS 34U
+#define NOMOS_UI_MAX_WIDGETS 36U
 #define NOMOS_UI_MAX_WINDOWS 8U
 #define NOMOS_UI_MAX_INTENTS 16U
+#define NOMOS_WM_MAX_WORKSPACES 4U
 
 #define NOMOS_FONT_W 8
 #define NOMOS_FONT_H 16
+
+typedef enum nomos_wm_mode {
+    NOMOS_WM_FLOAT = 0,
+    NOMOS_WM_TILED = 1,
+} nomos_wm_mode_t;
 
 typedef enum nomos_theme_id {
     NOMOS_THEME_MIDNIGHT      = 0,
@@ -52,7 +58,7 @@ typedef struct nomos_ui_widget_spec {
     const char* role;
     const char* id_kw;
     char        id_buf[24];
-    char        label_buf[104];
+    char        label_buf[160];
     int64_t     val;
     int64_t     min_val;
     int64_t     max_val;
@@ -98,9 +104,13 @@ typedef struct nomos_comp_window {
     uint32_t    gen;
     nomos_cap_t slot_read_cap;
     nomos_cap_t intent_send_ep;
+    uint8_t     ws_mask; /* Bitmask of workspaces (bit 0..3) where window is visible */
     bool        has_pos;
     int32_t     pos_x;
     int32_t     pos_y;
+    bool        has_size;
+    int32_t     size_w;
+    int32_t     size_h;
 } nomos_comp_window_t;
 
 typedef struct nomos_compositor {
@@ -109,10 +119,20 @@ typedef struct nomos_compositor {
     uint32_t            focused_slot;
     uint32_t            z_count;
     uint32_t            z_order[NOMOS_UI_MAX_WINDOWS]; /* Bottom-to-top stacking order */
+    uint8_t             drag_kind;                     /* 0=none, 1=move, 2=resize, 3=split_v, 4=split_h */
     uint32_t            dragging_slot;
     int32_t             drag_grab_dx;
     int32_t             drag_grab_dy;
+    int32_t             drag_orig_w;
+    int32_t             drag_orig_h;
     int32_t             desktop_scale;
+    bool                wm_enabled;
+    nomos_wm_mode_t     wm_mode;
+    uint32_t            active_workspace; /* 0..3 */
+    int32_t             screen_w;
+    int32_t             screen_h;
+    int32_t             split_x_permille; /* Master/Left split ratio (250..750, default 580) */
+    int32_t             split_y_permille; /* Left-column vertical split ratio (220..780, default 450) */
     nomos_comp_window_t windows[NOMOS_UI_MAX_WINDOWS];
 } nomos_compositor_t;
 
@@ -190,6 +210,30 @@ uint32_t nomos_compositor_top_window(const nomos_compositor_t* comp);
 bool nomos_compositor_window_pos(const nomos_compositor_t* comp, uint32_t win_slot, int32_t* x_out, int32_t* y_out);
 
 bool nomos_compositor_set_window_pos(nomos_compositor_t* comp, uint32_t win_slot, int32_t x, int32_t y);
+
+bool nomos_compositor_set_window_size(nomos_compositor_t* comp, uint32_t win_slot, int32_t w, int32_t h);
+
+/* Tiling Window Manager & 4-Workspace Switcher API */
+void nomos_compositor_enable_wm(nomos_compositor_t* comp,
+                                int32_t             screen_w,
+                                int32_t             screen_h,
+                                nomos_wm_mode_t     initial_mode);
+
+bool nomos_compositor_set_window_workspaces(nomos_compositor_t* comp, uint32_t win_slot, uint8_t ws_mask);
+
+bool nomos_compositor_switch_workspace(nomos_compositor_t* comp, uint32_t ws_idx);
+
+void nomos_compositor_toggle_wm_mode(nomos_compositor_t* comp);
+
+void nomos_compositor_cycle_focus(nomos_compositor_t* comp);
+
+bool nomos_compositor_get_window_rect(const nomos_compositor_t* comp,
+                                      uint32_t                  win_slot,
+                                      int32_t*                  x_out,
+                                      int32_t*                  y_out,
+                                      int32_t*                  w_out,
+                                      int32_t*                  h_out,
+                                      bool*                     visible_out);
 
 nomos_status_t nomos_compositor_register_window(nomos_compositor_t* comp,
                                                 uint32_t            owner_pid,

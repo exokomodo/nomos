@@ -114,6 +114,34 @@ void nomos_vecfont_ensure_init(void);
 
 uint8_t nomos_vecfont_sample_alpha(char c, int32_t px, int32_t py, int32_t scale);
 
+typedef struct nomos_clip_rect {
+    int32_t x0;
+    int32_t y0;
+    int32_t x1;
+    int32_t y1;
+} nomos_clip_rect_t;
+
+void nomos_vecfont_draw_char_clipped(uint32_t*                fb,
+                                     uint32_t                 fb_w,
+                                     uint32_t                 fb_h,
+                                     const nomos_clip_rect_t* clip,
+                                     int32_t                  x,
+                                     int32_t                  y,
+                                     char                     c,
+                                     uint32_t                 fg_rgba,
+                                     int32_t                  scale);
+
+void nomos_vecfont_draw_text_clipped(uint32_t*                fb,
+                                     uint32_t                 fb_w,
+                                     uint32_t                 fb_h,
+                                     const nomos_clip_rect_t* clip,
+                                     int32_t                  x,
+                                     int32_t                  y,
+                                     int32_t                  max_w,
+                                     const char*              text,
+                                     uint32_t                 fg_rgba,
+                                     int32_t                  scale);
+
 void nomos_vecfont_draw_char(
     uint32_t* fb, uint32_t fb_w, uint32_t fb_h, int32_t x, int32_t y, char c, uint32_t fg_rgba, int32_t scale);
 

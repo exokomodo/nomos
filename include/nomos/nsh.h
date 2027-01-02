@@ -31,17 +31,18 @@ extern "C" {
 #define NSH_MAX_CLOSURE_PARAMS 4U
 
 typedef enum nsh_val_kind {
-    NSH_VAL_NIL     = 0,
-    NSH_VAL_BOOL    = 1,
-    NSH_VAL_INT     = 2,
-    NSH_VAL_STR     = 3,
-    NSH_VAL_SYM     = 4,
-    NSH_VAL_KW      = 5,
-    NSH_VAL_CONS    = 6,
-    NSH_VAL_MAP     = 7, /* List of (key . val) cons pairs */
-    NSH_VAL_TAGGED  = 8, /* Tag string + inner value */
-    NSH_VAL_BUILTIN = 9,
-    NSH_VAL_CLOSURE = 10,
+    NSH_VAL_NIL      = 0,
+    NSH_VAL_BOOL     = 1,
+    NSH_VAL_INT      = 2,
+    NSH_VAL_STR      = 3,
+    NSH_VAL_SYM      = 4,
+    NSH_VAL_KW       = 5,
+    NSH_VAL_CONS     = 6,
+    NSH_VAL_MAP      = 7, /* List of (key . val) cons pairs */
+    NSH_VAL_TAGGED   = 8, /* Tag string + inner value */
+    NSH_VAL_BUILTIN  = 9,
+    NSH_VAL_CLOSURE  = 10,
+    NSH_VAL_PKG_PROC = 11, /* Compiled ^Package .nir callable directly in Lisp-1 */
 } nsh_val_kind_t;
 
 typedef enum nsh_status {
@@ -81,7 +82,7 @@ typedef struct nsh_node {
 
 typedef struct nsh_binding {
     bool      used;
-    char      name[24];
+    char      name[32];
     nsh_ref_t val;
 } nsh_binding_t;
 
@@ -111,6 +112,10 @@ void nomos_nsh_init(nomos_nsh_t*     sh,
 void nomos_nsh_set_nir_executor(nomos_nsh_t* sh, nomos_nsh_exec_nir_fn_t fn, void* ctx);
 
 void nomos_nsh_set_persister(nomos_nsh_t* sh, nomos_nsh_persist_fn_t fn, void* ctx);
+
+void nomos_nsh_bind_package(nomos_nsh_t* sh, const char* pkg_name, uint8_t user_arity);
+
+void nomos_nsh_sync_store_packages(nomos_nsh_t* sh);
 
 nsh_status_t nomos_nsh_eval_line(nomos_nsh_t* sh, const char* line, nsh_ref_t* result_out);
 

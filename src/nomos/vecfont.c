@@ -900,18 +900,47 @@ uint32_t nomos_alpha_blend_rgba(uint32_t bg_rgba, uint32_t fg_rgba, uint8_t alph
     return 0xFF000000U | (b << 16U) | (g << 8U) | r;
 }
 
-void nomos_vecfont_draw_char(
-    uint32_t* fb, uint32_t fb_w, uint32_t fb_h, int32_t x, int32_t y, char c, uint32_t fg_rgba, int32_t scale) {
+void nomos_vecfont_draw_char_clipped(uint32_t*                fb,
+                                     uint32_t                 fb_w,
+                                     uint32_t                 fb_h,
+                                     const nomos_clip_rect_t* clip,
+                                     int32_t                  x,
+                                     int32_t                  y,
+                                     char                     c,
+                                     uint32_t                 fg_rgba,
+                                     int32_t                  scale) {
     if (fb == NULL || (uint8_t)c < 0x20U || (uint8_t)c > 0x7EU || scale <= 0) {
         return;
     }
+    int32_t cx0 = 0;
+    int32_t cy0 = 0;
+    int32_t cx1 = (int32_t)fb_w;
+    int32_t cy1 = (int32_t)fb_h;
+    if (clip != NULL) {
+        if (clip->x0 > cx0) {
+            cx0 = clip->x0;
+        }
+        if (clip->y0 > cy0) {
+            cy0 = clip->y0;
+        }
+        if (clip->x1 < cx1) {
+            cx1 = clip->x1;
+        }
+        if (clip->y1 < cy1) {
+            cy1 = clip->y1;
+        }
+    }
+    if (cx0 >= cx1 || cy0 >= cy1) {
+        return;
+    }
+
     nomos_vecfont_ensure_init();
     uint32_t g = (uint32_t)((uint8_t)c - 0x20U);
 
     if (scale == 2) {
         for (int32_t row = 0; row < 32; ++row) {
             int32_t py = y + row;
-            if (py < 0 || py >= (int32_t)fb_h) {
+            if (py < cy0 || py >= cy1) {
                 continue;
             }
             uint32_t*      dst  = fb + (uint32_t)py * fb_w;
@@ -922,7 +951,7 @@ void nomos_vecfont_draw_char(
                     continue;
                 }
                 int32_t px = x + col;
-                if (px >= 0 && px < (int32_t)fb_w) {
+                if (px >= cx0 && px < cx1) {
                     dst[px] = (a == 255U) ? fg_rgba : nomos_alpha_blend_rgba(dst[px], fg_rgba, a);
                 }
             }
@@ -933,7 +962,7 @@ void nomos_vecfont_draw_char(
     if (scale == 1) {
         for (int32_t row = 0; row < 16; ++row) {
             int32_t py = y + row;
-            if (py < 0 || py >= (int32_t)fb_h) {
+            if (py < cy0 || py >= cy1) {
                 continue;
             }
             uint32_t*      dst  = fb + (uint32_t)py * fb_w;
@@ -944,7 +973,7 @@ void nomos_vecfont_draw_char(
                     continue;
                 }
                 int32_t px = x + col;
-                if (px >= 0 && px < (int32_t)fb_w) {
+                if (px >= cx0 && px < cx1) {
                     dst[px] = (a == 255U) ? fg_rgba : nomos_alpha_blend_rgba(dst[px], fg_rgba, a);
                 }
             }
@@ -952,7 +981,6 @@ void nomos_vecfont_draw_char(
         return;
     }
 
-    /* Arbitrary integer scale >= 3: scale up the 2x anti-aliased Retina atlas */
     int32_t mult = scale / 2;
     if (mult < 1) {
         mult = 1;
@@ -966,19 +994,49 @@ void nomos_vecfont_draw_char(
             }
             for (int32_t sy = 0; sy < mult; ++sy) {
                 int32_t py = y + row * mult + sy;
-                if (py < 0 || py >= (int32_t)fb_h) {
+                if (py < cy0 || py >= cy1) {
                     continue;
                 }
                 uint32_t* dst = fb + (uint32_t)py * fb_w;
                 for (int32_t sx = 0; sx < mult; ++sx) {
                     int32_t px = x + col * mult + sx;
-                    if (px >= 0 && px < (int32_t)fb_w) {
+                    if (px >= cx0 && px < cx1) {
                         dst[px] = (a == 255U) ? fg_rgba : nomos_alpha_blend_rgba(dst[px], fg_rgba, a);
                     }
                 }
             }
         }
     }
+}
+
+void nomos_vecfont_draw_text_clipped(uint32_t*                fb,
+                                     uint32_t                 fb_w,
+                                     uint32_t                 fb_h,
+                                     const nomos_clip_rect_t* clip,
+                                     int32_t                  x,
+                                     int32_t                  y,
+                                     int32_t                  max_w,
+                                     const char*              text,
+                                     uint32_t                 fg_rgba,
+                                     int32_t                  scale) {
+    int32_t cell_w = 8 * scale;
+    if (fb == NULL || text == NULL || scale <= 0 || max_w < cell_w) {
+        return;
+    }
+    int32_t cur_x = x;
+    int32_t end_x = x + max_w;
+    for (size_t i = 0U; text[i] != '\0'; ++i) {
+        if (cur_x + cell_w > end_x) {
+            break;
+        }
+        nomos_vecfont_draw_char_clipped(fb, fb_w, fb_h, clip, cur_x, y, text[i], fg_rgba, scale);
+        cur_x += cell_w;
+    }
+}
+
+void nomos_vecfont_draw_char(
+    uint32_t* fb, uint32_t fb_w, uint32_t fb_h, int32_t x, int32_t y, char c, uint32_t fg_rgba, int32_t scale) {
+    nomos_vecfont_draw_char_clipped(fb, fb_w, fb_h, NULL, x, y, c, fg_rgba, scale);
 }
 
 void nomos_vecfont_draw_text(uint32_t*   fb,
@@ -990,17 +1048,5 @@ void nomos_vecfont_draw_text(uint32_t*   fb,
                              const char* text,
                              uint32_t    fg_rgba,
                              int32_t     scale) {
-    int32_t cell_w = 8 * scale;
-    if (fb == NULL || text == NULL || scale <= 0 || max_w < cell_w) {
-        return;
-    }
-    int32_t cur_x = x;
-    int32_t end_x = x + max_w;
-    for (size_t i = 0U; text[i] != '\0'; ++i) {
-        if (cur_x + cell_w > end_x) {
-            break;
-        }
-        nomos_vecfont_draw_char(fb, fb_w, fb_h, cur_x, y, text[i], fg_rgba, scale);
-        cur_x += cell_w;
-    }
+    nomos_vecfont_draw_text_clipped(fb, fb_w, fb_h, NULL, x, y, max_w, text, fg_rgba, scale);
 }

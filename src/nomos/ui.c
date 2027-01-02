@@ -81,13 +81,33 @@ static size_t ui_fmt_i64(char* dst, size_t cap, int64_t val) {
 
 /* ---------------- Anti-Aliased Vector Typography & Cursor Primitives ---------------- */
 
-static void nomos_fb_draw_char_scaled(
-    uint32_t* fb, uint32_t fb_w, uint32_t fb_h, int32_t x, int32_t y, char c, uint32_t fg_rgba, int32_t scale) {
-    nomos_vecfont_draw_char(fb, fb_w, fb_h, x, y, c, fg_rgba, scale);
-}
-
 void nomos_fb_draw_char(uint32_t* fb, uint32_t fb_w, uint32_t fb_h, int32_t x, int32_t y, char c, uint32_t fg_rgba) {
     nomos_vecfont_draw_char(fb, fb_w, fb_h, x, y, c, fg_rgba, 1);
+}
+
+static void nomos_fb_draw_char_clipped_s(uint32_t*                fb,
+                                         uint32_t                 fb_w,
+                                         uint32_t                 fb_h,
+                                         const nomos_clip_rect_t* clip,
+                                         int32_t                  x,
+                                         int32_t                  y,
+                                         char                     c,
+                                         uint32_t                 fg_rgba,
+                                         int32_t                  scale) {
+    nomos_vecfont_draw_char_clipped(fb, fb_w, fb_h, clip, x, y, c, fg_rgba, scale);
+}
+
+static void nomos_fb_draw_text_clipped_s(uint32_t*                fb,
+                                         uint32_t                 fb_w,
+                                         uint32_t                 fb_h,
+                                         const nomos_clip_rect_t* clip,
+                                         int32_t                  x,
+                                         int32_t                  y,
+                                         int32_t                  max_w,
+                                         const char*              text,
+                                         uint32_t                 fg_rgba,
+                                         int32_t                  scale) {
+    nomos_vecfont_draw_text_clipped(fb, fb_w, fb_h, clip, x, y, max_w, text, fg_rgba, scale);
 }
 
 static void nomos_fb_draw_text_scaled(uint32_t*   fb,
@@ -624,19 +644,200 @@ nomos_status_t nomos_ui_end(nomos_ui_client_t* ui, uint64_t* published_gen_out) 
 
 /* ---------------- Compositor, Pointer Hit-Testing, & AI Agent Bus ---------------- */
 
+enum {
+    COMP_DRAG_NONE    = 0,
+    COMP_DRAG_MOVE    = 1,
+    COMP_DRAG_RESIZE  = 2,
+    COMP_DRAG_SPLIT_V = 3,
+    COMP_DRAG_SPLIT_H = 4,
+};
+
 void nomos_compositor_init(nomos_compositor_t* comp, nomos_kernel_t* k, uint32_t comp_pid) {
     if (comp == NULL) {
         return;
     }
     ui_zero(comp, sizeof(*comp));
-    comp->kernel        = k;
-    comp->comp_pid      = comp_pid;
-    comp->desktop_scale = 1;
+    comp->kernel           = k;
+    comp->comp_pid         = comp_pid;
+    comp->desktop_scale    = 1;
+    comp->split_x_permille = 580;
+    comp->split_y_permille = 450;
 }
 
 void nomos_compositor_set_scale(nomos_compositor_t* comp, int32_t scale) {
     if (comp != NULL) {
         comp->desktop_scale = (scale >= 2) ? 2 : 1;
+    }
+}
+
+void nomos_compositor_enable_wm(nomos_compositor_t* comp,
+                                int32_t             screen_w,
+                                int32_t             screen_h,
+                                nomos_wm_mode_t     initial_mode) {
+    if (comp == NULL) {
+        return;
+    }
+    comp->wm_enabled       = true;
+    comp->wm_mode          = initial_mode;
+    comp->screen_w         = screen_w > 320 ? screen_w : 800;
+    comp->screen_h         = screen_h > 200 ? screen_h : 600;
+    comp->active_workspace = 0U;
+    comp->split_x_permille = 580;
+    comp->split_y_permille = 450;
+}
+
+static bool comp_win_on_active_ws(const nomos_compositor_t* comp, uint32_t slot) {
+    if (slot == 0U || slot >= NOMOS_UI_MAX_WINDOWS || !comp->windows[slot].active) {
+        return false;
+    }
+    if (!comp->wm_enabled) {
+        return true;
+    }
+    uint8_t mask = comp->windows[slot].ws_mask != 0U ? comp->windows[slot].ws_mask : 0x0FU;
+    return (mask & (uint8_t)(1U << (comp->active_workspace & 3U))) != 0U;
+}
+
+static uint32_t comp_collect_ws_windows(const nomos_compositor_t* comp, uint32_t out_slots[NOMOS_UI_MAX_WINDOWS]) {
+    uint32_t cnt = 0U;
+    for (uint32_t i = 1U; i < NOMOS_UI_MAX_WINDOWS; ++i) {
+        if (comp_win_on_active_ws(comp, i)) {
+            out_slots[cnt++] = i;
+        }
+    }
+    return cnt;
+}
+
+bool nomos_compositor_set_window_workspaces(nomos_compositor_t* comp, uint32_t win_slot, uint8_t ws_mask) {
+    if (comp == NULL || win_slot == 0U || win_slot >= NOMOS_UI_MAX_WINDOWS || !comp->windows[win_slot].active) {
+        return false;
+    }
+    comp->windows[win_slot].ws_mask = ws_mask != 0U ? ws_mask : 0x01U;
+    return true;
+}
+
+bool nomos_compositor_switch_workspace(nomos_compositor_t* comp, uint32_t ws_idx) {
+    if (comp == NULL || ws_idx >= NOMOS_WM_MAX_WORKSPACES) {
+        return false;
+    }
+    comp->active_workspace = ws_idx;
+    comp->drag_kind        = COMP_DRAG_NONE;
+    comp->dragging_slot    = 0U;
+
+    /* Ensure focused window is visible on the new workspace; otherwise focus topmost visible */
+    if (!comp_win_on_active_ws(comp, comp->focused_slot)) {
+        for (uint32_t z = comp->z_count; z >= 1U; --z) {
+            uint32_t sl = comp->z_order[z - 1U];
+            if (comp_win_on_active_ws(comp, sl)) {
+                comp->focused_slot = sl;
+                break;
+            }
+        }
+    }
+    return true;
+}
+
+void nomos_compositor_toggle_wm_mode(nomos_compositor_t* comp) {
+    if (comp == NULL) {
+        return;
+    }
+    comp->wm_mode       = (comp->wm_mode == NOMOS_WM_TILED) ? NOMOS_WM_FLOAT : NOMOS_WM_TILED;
+    comp->drag_kind     = COMP_DRAG_NONE;
+    comp->dragging_slot = 0U;
+}
+
+void nomos_compositor_cycle_focus(nomos_compositor_t* comp) {
+    if (comp == NULL) {
+        return;
+    }
+    uint32_t vis[NOMOS_UI_MAX_WINDOWS];
+    uint32_t n = comp_collect_ws_windows(comp, vis);
+    if (n == 0U) {
+        return;
+    }
+    uint32_t next_slot = vis[0];
+    for (uint32_t i = 0U; i < n; ++i) {
+        if (vis[i] == comp->focused_slot) {
+            next_slot = vis[(i + 1U) % n];
+            break;
+        }
+    }
+    (void)nomos_compositor_bring_to_front(comp, next_slot);
+}
+
+static void comp_compute_tiled_rect(const nomos_compositor_t* comp,
+                                    uint32_t                  target_slot,
+                                    int32_t*                  x_out,
+                                    int32_t*                  y_out,
+                                    int32_t*                  w_out,
+                                    int32_t*                  h_out) {
+    int32_t s      = comp->desktop_scale >= 2 ? 2 : 1;
+    int32_t pad    = 8 * s;
+    int32_t gap    = 10 * s;
+    int32_t top_y  = 27 * s + pad;
+    int32_t area_x = pad;
+    int32_t area_y = top_y;
+    int32_t area_w = comp->screen_w - 2 * pad;
+    int32_t area_h = comp->screen_h - top_y - pad;
+
+    uint32_t vis[NOMOS_UI_MAX_WINDOWS];
+    uint32_t n   = comp_collect_ws_windows(comp, vis);
+    uint32_t idx = 0U;
+    for (uint32_t i = 0U; i < n; ++i) {
+        if (vis[i] == target_slot) {
+            idx = i;
+            break;
+        }
+    }
+
+    if (n <= 1U) {
+        *x_out = area_x;
+        *y_out = area_y;
+        *w_out = area_w;
+        *h_out = area_h;
+        return;
+    }
+
+    int32_t left_w  = ((area_w - gap) * comp->split_x_permille) / 1000;
+    int32_t right_w = area_w - gap - left_w;
+    int32_t right_x = area_x + left_w + gap;
+
+    if (n == 2U) {
+        if (idx == 0U) {
+            *x_out = area_x;
+            *y_out = area_y;
+            *w_out = left_w;
+            *h_out = area_h;
+        } else {
+            *x_out = right_x;
+            *y_out = area_y;
+            *w_out = right_w;
+            *h_out = area_h;
+        }
+        return;
+    }
+
+    /* 3+ windows: Left column splits Top (`vis[0]`, e.g. `nsh`) & Bottom (`vis[n-1]`, e.g. `Bred`);
+     * Right column hosts `vis[1]` (`Studio`) and any extra windows stacked vertically! */
+    int32_t top_h = ((area_h - gap) * comp->split_y_permille) / 1000;
+    int32_t bot_h = area_h - gap - top_h;
+    if (idx == 0U) {
+        *x_out = area_x;
+        *y_out = area_y;
+        *w_out = left_w;
+        *h_out = top_h;
+    } else if (idx == 2U) {
+        *x_out = area_x;
+        *y_out = area_y + top_h + gap;
+        *w_out = left_w;
+        *h_out = bot_h;
+    } else {
+        uint32_t right_cnt = n - 2U;
+        uint32_t r_idx     = (idx == 1U) ? 0U : (idx - 2U);
+        int32_t  cell_h    = (area_h - gap * ((int32_t)right_cnt - 1)) / (int32_t)right_cnt;
+        *x_out             = right_x;
+        *y_out             = area_y + (int32_t)r_idx * (cell_h + gap);
+        *w_out             = right_w;
+        *h_out             = cell_h;
     }
 }
 
@@ -691,10 +892,15 @@ static bool comp_read_win_frame(const nomos_compositor_t* comp,
     }
     int32_t bx = (int32_t)ndron_list_get(bounds, 0U)->as.i64;
     int32_t by = (int32_t)ndron_list_get(bounds, 1U)->as.i64;
-    int32_t ww = (int32_t)ndron_list_get(bounds, 2U)->as.i64;
-    int32_t wh = (int32_t)ndron_list_get(bounds, 3U)->as.i64;
+    int32_t bw = (int32_t)ndron_list_get(bounds, 2U)->as.i64;
+    int32_t bh = (int32_t)ndron_list_get(bounds, 3U)->as.i64;
     int32_t ex = comp->windows[slot].has_pos ? comp->windows[slot].pos_x : bx;
     int32_t ey = comp->windows[slot].has_pos ? comp->windows[slot].pos_y : by;
+    int32_t ew = comp->windows[slot].has_size ? comp->windows[slot].size_w : bw;
+    int32_t eh = comp->windows[slot].has_size ? comp->windows[slot].size_h : bh;
+    if (comp->wm_enabled && comp->wm_mode == NOMOS_WM_TILED) {
+        comp_compute_tiled_rect(comp, slot, &ex, &ey, &ew, &eh);
+    }
     if (arena_out != NULL) {
         *arena_out = arena;
     }
@@ -711,11 +917,78 @@ static bool comp_read_win_frame(const nomos_compositor_t* comp,
         *eff_y_out = ey;
     }
     if (w_out != NULL) {
-        *w_out = ww;
+        *w_out = ew;
     }
     if (h_out != NULL) {
-        *h_out = wh;
+        *h_out = eh;
     }
+    return true;
+}
+
+bool nomos_compositor_get_window_rect(const nomos_compositor_t* comp,
+                                      uint32_t                  win_slot,
+                                      int32_t*                  x_out,
+                                      int32_t*                  y_out,
+                                      int32_t*                  w_out,
+                                      int32_t*                  h_out,
+                                      bool*                     visible_out) {
+    if (visible_out != NULL) {
+        *visible_out = false;
+    }
+    if (comp == NULL || win_slot == 0U || win_slot >= NOMOS_UI_MAX_WINDOWS || !comp->windows[win_slot].active) {
+        return false;
+    }
+    bool vis = comp_win_on_active_ws(comp, win_slot);
+    if (visible_out != NULL) {
+        *visible_out = vis;
+    }
+    if (comp->wm_enabled && comp->wm_mode == NOMOS_WM_TILED) {
+        int32_t tx = 0, ty = 0, tw = 0, th = 0;
+        comp_compute_tiled_rect(comp, win_slot, &tx, &ty, &tw, &th);
+        if (x_out != NULL) {
+            *x_out = tx;
+        }
+        if (y_out != NULL) {
+            *y_out = ty;
+        }
+        if (w_out != NULL) {
+            *w_out = tw;
+        }
+        if (h_out != NULL) {
+            *h_out = th;
+        }
+        return true;
+    }
+    int32_t ex = 0, ey = 0, ew = 0, eh = 0;
+    if (!comp_read_win_frame(comp, win_slot, NULL, NULL, NULL, &ex, &ey, &ew, &eh)) {
+        ex = comp->windows[win_slot].pos_x;
+        ey = comp->windows[win_slot].pos_y;
+        ew = comp->windows[win_slot].size_w;
+        eh = comp->windows[win_slot].size_h;
+    }
+    if (x_out != NULL) {
+        *x_out = ex;
+    }
+    if (y_out != NULL) {
+        *y_out = ey;
+    }
+    if (w_out != NULL) {
+        *w_out = ew;
+    }
+    if (h_out != NULL) {
+        *h_out = eh;
+    }
+    return true;
+}
+
+bool nomos_compositor_set_window_size(nomos_compositor_t* comp, uint32_t win_slot, int32_t w, int32_t h) {
+    if (comp == NULL || win_slot == 0U || win_slot >= NOMOS_UI_MAX_WINDOWS || !comp->windows[win_slot].active) {
+        return false;
+    }
+    int32_t s                        = comp->desktop_scale >= 2 ? 2 : 1;
+    comp->windows[win_slot].has_size = true;
+    comp->windows[win_slot].size_w   = w > 220 * s ? w : 220 * s;
+    comp->windows[win_slot].size_h   = h > 140 * s ? h : 140 * s;
     return true;
 }
 
@@ -761,9 +1034,13 @@ nomos_status_t nomos_compositor_register_window(nomos_compositor_t* comp,
             comp->windows[i].owner_pid      = owner_pid;
             comp->windows[i].slot_read_cap  = slot_read_cap;
             comp->windows[i].intent_send_ep = intent_send_ep;
+            comp->windows[i].ws_mask        = 0x01U;
             comp->windows[i].has_pos        = false;
             comp->windows[i].pos_x          = 0;
             comp->windows[i].pos_y          = 0;
+            comp->windows[i].has_size       = false;
+            comp->windows[i].size_w         = 0;
+            comp->windows[i].size_h         = 0;
             (void)nomos_compositor_bring_to_front(comp, i);
             if (inspect_cap_out != NULL) {
                 *inspect_cap_out = nomos_cap_make(i, gen, NOMOS_RIGHT_READ | NOMOS_RIGHT_DERIVE);
@@ -938,6 +1215,31 @@ static const void* comp_resolve_buffer_cap(const nomos_compositor_t* comp, uint3
     return NULL;
 }
 
+/* Top-bar workspace & layout pill hit-box geometry (shared between pointer_event & render_desktop) */
+static int32_t comp_topbar_pill_x(int32_t s, uint32_t pill_idx, int32_t* w_out) {
+    /* Pills 0..3: Workspaces 1..4 (72*s wide); Pill 4: Tiled/Float (94*s); Pill 5: Focus Next (62*s) */
+    int32_t base_x = 136 * s;
+    int32_t gap    = 6 * s;
+    int32_t ws_w   = 74 * s;
+    if (pill_idx < 4U) {
+        if (w_out != NULL) {
+            *w_out = ws_w;
+        }
+        return base_x + (int32_t)pill_idx * (ws_w + gap);
+    }
+    int32_t after_ws = base_x + 4 * (ws_w + gap) + 6 * s;
+    if (pill_idx == 4U) {
+        if (w_out != NULL) {
+            *w_out = 96 * s;
+        }
+        return after_ws;
+    }
+    if (w_out != NULL) {
+        *w_out = 68 * s;
+    }
+    return after_ws + 96 * s + gap;
+}
+
 nomos_status_t nomos_compositor_pointer_event(
     nomos_compositor_t* comp, int32_t mx, int32_t my, bool left_down, bool left_just_pressed, bool* handled_out) {
     if (handled_out != NULL) {
@@ -949,35 +1251,137 @@ nomos_status_t nomos_compositor_pointer_event(
     int32_t s = comp->desktop_scale >= 2 ? 2 : 1;
 
     if (!left_down) {
+        comp->drag_kind     = COMP_DRAG_NONE;
         comp->dragging_slot = 0U;
         if (!left_just_pressed) {
             return NOMOS_OK;
         }
     }
 
-    /* Continue active window titlebar drag smoothly at 60 Hz */
-    if (comp->dragging_slot != 0U && left_down && !left_just_pressed) {
-        uint32_t ds = comp->dragging_slot;
-        if (ds < NOMOS_UI_MAX_WINDOWS && comp->windows[ds].active) {
-            int32_t ny = my - comp->drag_grab_dy;
-            if (ny < 0) {
-                ny = 0;
+    /* Continue active drag (Window Move, Corner Resize, or Tiling Splitter Resize!) at 60 Hz */
+    if (comp->drag_kind != COMP_DRAG_NONE && left_down && !left_just_pressed) {
+        if (comp->drag_kind == COMP_DRAG_MOVE) {
+            uint32_t ds = comp->dragging_slot;
+            if (ds < NOMOS_UI_MAX_WINDOWS && comp->windows[ds].active) {
+                int32_t min_y = comp->wm_enabled ? (27 * s) : 0;
+                int32_t ny    = my - comp->drag_grab_dy;
+                if (ny < min_y) {
+                    ny = min_y;
+                }
+                comp->windows[ds].has_pos = true;
+                comp->windows[ds].pos_x   = mx - comp->drag_grab_dx;
+                comp->windows[ds].pos_y   = ny;
+                if (handled_out != NULL) {
+                    *handled_out = true;
+                }
+                return NOMOS_OK;
             }
-            comp->windows[ds].has_pos = true;
-            comp->windows[ds].pos_x   = mx - comp->drag_grab_dx;
-            comp->windows[ds].pos_y   = ny;
+        } else if (comp->drag_kind == COMP_DRAG_RESIZE) {
+            uint32_t ds = comp->dragging_slot;
+            if (ds < NOMOS_UI_MAX_WINDOWS && comp->windows[ds].active) {
+                int32_t nw = comp->drag_orig_w + (mx - comp->drag_grab_dx);
+                int32_t nh = comp->drag_orig_h + (my - comp->drag_grab_dy);
+                (void)nomos_compositor_set_window_size(comp, ds, nw, nh);
+                if (handled_out != NULL) {
+                    *handled_out = true;
+                }
+                return NOMOS_OK;
+            }
+        } else if (comp->drag_kind == COMP_DRAG_SPLIT_V && comp->screen_w > 200) {
+            int32_t pad    = 8 * s;
+            int32_t area_w = comp->screen_w - 2 * pad;
+            int32_t pm     = ((mx - pad) * 1000) / (area_w > 1 ? area_w : 1);
+            if (pm < 260) {
+                pm = 260;
+            }
+            if (pm > 740) {
+                pm = 740;
+            }
+            comp->split_x_permille = pm;
+            if (handled_out != NULL) {
+                *handled_out = true;
+            }
+            return NOMOS_OK;
+        } else if (comp->drag_kind == COMP_DRAG_SPLIT_H && comp->screen_h > 200) {
+            int32_t pad    = 8 * s;
+            int32_t top_y  = 27 * s + pad;
+            int32_t area_h = comp->screen_h - top_y - pad;
+            int32_t pm     = ((my - top_y) * 1000) / (area_h > 1 ? area_h : 1);
+            if (pm < 240) {
+                pm = 240;
+            }
+            if (pm > 760) {
+                pm = 760;
+            }
+            comp->split_y_permille = pm;
             if (handled_out != NULL) {
                 *handled_out = true;
             }
             return NOMOS_OK;
         }
+        comp->drag_kind     = COMP_DRAG_NONE;
         comp->dragging_slot = 0U;
     }
 
-    /* Hit-test windows strictly top-to-bottom in `z_order` */
+    /* 1. Top OS Bar Workspace & WM Mode Pills (`y < 27 * s`) */
+    if (comp->wm_enabled && left_just_pressed && my >= 0 && my < 27 * s) {
+        for (uint32_t p = 0U; p < 6U; ++p) {
+            int32_t pw = 0;
+            int32_t px = comp_topbar_pill_x(s, p, &pw);
+            if (mx >= px && mx < px + pw && my >= 3 * s && my < 23 * s) {
+                if (p < 4U) {
+                    (void)nomos_compositor_switch_workspace(comp, p);
+                } else if (p == 4U) {
+                    nomos_compositor_toggle_wm_mode(comp);
+                } else {
+                    nomos_compositor_cycle_focus(comp);
+                }
+                if (handled_out != NULL) {
+                    *handled_out = true;
+                }
+                return NOMOS_OK;
+            }
+        }
+        return NOMOS_OK;
+    }
+
+    /* 2. Tiling Splitter Divider Drag Hit-Test in `NOMOS_WM_TILED` */
+    if (comp->wm_enabled && comp->wm_mode == NOMOS_WM_TILED && left_just_pressed) {
+        uint32_t vis[NOMOS_UI_MAX_WINDOWS];
+        uint32_t n = comp_collect_ws_windows(comp, vis);
+        if (n >= 2U) {
+            int32_t pad     = 8 * s;
+            int32_t gap     = 10 * s;
+            int32_t top_y   = 27 * s + pad;
+            int32_t area_w  = comp->screen_w - 2 * pad;
+            int32_t area_h  = comp->screen_h - top_y - pad;
+            int32_t left_w  = ((area_w - gap) * comp->split_x_permille) / 1000;
+            int32_t split_x = pad + left_w;
+            if (mx >= split_x - 3 * s && mx <= split_x + gap + 3 * s && my >= top_y && my < top_y + area_h) {
+                comp->drag_kind = COMP_DRAG_SPLIT_V;
+                if (handled_out != NULL) {
+                    *handled_out = true;
+                }
+                return NOMOS_OK;
+            }
+            if (n >= 3U) {
+                int32_t top_h   = ((area_h - gap) * comp->split_y_permille) / 1000;
+                int32_t split_y = top_y + top_h;
+                if (mx >= pad && mx < split_x && my >= split_y - 3 * s && my <= split_y + gap + 3 * s) {
+                    comp->drag_kind = COMP_DRAG_SPLIT_H;
+                    if (handled_out != NULL) {
+                        *handled_out = true;
+                    }
+                    return NOMOS_OK;
+                }
+            }
+        }
+    }
+
+    /* 3. Hit-test visible windows strictly top-to-bottom in `z_order` */
     for (uint32_t z = comp->z_count; z >= 1U; --z) {
         uint32_t idx = comp->z_order[z - 1U];
-        if (idx == 0U || idx >= NOMOS_UI_MAX_WINDOWS || !comp->windows[idx].active) {
+        if (!comp_win_on_active_ws(comp, idx)) {
             continue;
         }
         const void* arena  = NULL;
@@ -1000,15 +1404,45 @@ nomos_status_t nomos_compositor_pointer_event(
             (void)nomos_compositor_bring_to_front(comp, idx);
         }
 
-        /* Titlebar press initiates live window dragging! */
-        if (left_just_pressed && my >= wy && my < wy + 24 * s) {
-            comp->dragging_slot = idx;
-            comp->drag_grab_dx  = mx - wx;
-            comp->drag_grab_dy  = my - wy;
+        bool can_float_drag = (!comp->wm_enabled || comp->wm_mode == NOMOS_WM_FLOAT);
+
+        /* Bottom-right 18*s x 18*s corner grip initiates live Window Resize in Float mode! */
+        if (can_float_drag && left_just_pressed && mx >= wx + ww - 18 * s && my >= wy + wh - 18 * s) {
+            comp->windows[idx].has_pos  = true;
+            comp->windows[idx].pos_x    = wx;
+            comp->windows[idx].pos_y    = wy;
+            comp->windows[idx].has_size = true;
+            comp->windows[idx].size_w   = ww;
+            comp->windows[idx].size_h   = wh;
+            comp->drag_kind             = COMP_DRAG_RESIZE;
+            comp->dragging_slot         = idx;
+            comp->drag_grab_dx          = mx;
+            comp->drag_grab_dy          = my;
+            comp->drag_orig_w           = ww;
+            comp->drag_orig_h           = wh;
             if (handled_out != NULL) {
                 *handled_out = true;
             }
             return NOMOS_OK;
+        }
+
+        /* Titlebar press initiates live window dragging in Float mode (or focus in Tiled mode)! */
+        if (left_just_pressed && my >= wy && my < wy + 24 * s) {
+            if (can_float_drag) {
+                comp->drag_kind     = COMP_DRAG_MOVE;
+                comp->dragging_slot = idx;
+                comp->drag_grab_dx  = mx - wx;
+                comp->drag_grab_dy  = my - wy;
+            }
+            if (handled_out != NULL) {
+                *handled_out = true;
+            }
+            return NOMOS_OK;
+        }
+
+        /* Ignore widget hits outside the window's clipped client area! */
+        if (mx < wx + s || mx >= wx + ww - s || my < wy + 24 * s || my >= wy + wh - s) {
+            break;
         }
 
         const ndron_val_t* fmap    = ndron_tagged_inner(ndron_root(arena));
@@ -1101,15 +1535,40 @@ nomos_status_t nomos_compositor_pointer_event(
     return NOMOS_OK;
 }
 
-static void
-fill_rect(uint32_t* fb, uint32_t fb_w, uint32_t fb_h, int32_t x, int32_t y, int32_t w, int32_t h, uint32_t rgba) {
+static void fill_rect_clipped(uint32_t*                fb,
+                              uint32_t                 fb_w,
+                              uint32_t                 fb_h,
+                              const nomos_clip_rect_t* clip,
+                              int32_t                  x,
+                              int32_t                  y,
+                              int32_t                  w,
+                              int32_t                  h,
+                              uint32_t                 rgba) {
     if (w <= 0 || h <= 0) {
         return;
     }
-    int32_t x0 = x < 0 ? 0 : x;
-    int32_t y0 = y < 0 ? 0 : y;
-    int32_t x1 = (x + w) > (int32_t)fb_w ? (int32_t)fb_w : (x + w);
-    int32_t y1 = (y + h) > (int32_t)fb_h ? (int32_t)fb_h : (y + h);
+    int32_t lim_x0 = 0;
+    int32_t lim_y0 = 0;
+    int32_t lim_x1 = (int32_t)fb_w;
+    int32_t lim_y1 = (int32_t)fb_h;
+    if (clip != NULL) {
+        if (clip->x0 > lim_x0) {
+            lim_x0 = clip->x0;
+        }
+        if (clip->y0 > lim_y0) {
+            lim_y0 = clip->y0;
+        }
+        if (clip->x1 < lim_x1) {
+            lim_x1 = clip->x1;
+        }
+        if (clip->y1 < lim_y1) {
+            lim_y1 = clip->y1;
+        }
+    }
+    int32_t x0 = x < lim_x0 ? lim_x0 : x;
+    int32_t y0 = y < lim_y0 ? lim_y0 : y;
+    int32_t x1 = (x + w) > lim_x1 ? lim_x1 : (x + w);
+    int32_t y1 = (y + h) > lim_y1 ? lim_y1 : (y + h);
     if (x0 >= x1 || y0 >= y1) {
         return;
     }
@@ -1132,15 +1591,28 @@ fill_rect(uint32_t* fb, uint32_t fb_w, uint32_t fb_h, int32_t x, int32_t y, int3
     }
 }
 
-static void stroke_rect_scaled(
-    uint32_t* fb, uint32_t fb_w, uint32_t fb_h, int32_t x, int32_t y, int32_t w, int32_t h, int32_t t, uint32_t rgba) {
+static void
+fill_rect(uint32_t* fb, uint32_t fb_w, uint32_t fb_h, int32_t x, int32_t y, int32_t w, int32_t h, uint32_t rgba) {
+    fill_rect_clipped(fb, fb_w, fb_h, NULL, x, y, w, h, rgba);
+}
+
+static void stroke_rect_clipped(uint32_t*                fb,
+                                uint32_t                 fb_w,
+                                uint32_t                 fb_h,
+                                const nomos_clip_rect_t* clip,
+                                int32_t                  x,
+                                int32_t                  y,
+                                int32_t                  w,
+                                int32_t                  h,
+                                int32_t                  t,
+                                uint32_t                 rgba) {
     if (w <= t || h <= t || t <= 0) {
         return;
     }
-    fill_rect(fb, fb_w, fb_h, x, y, w, t, rgba);
-    fill_rect(fb, fb_w, fb_h, x, y + h - t, w, t, rgba);
-    fill_rect(fb, fb_w, fb_h, x, y, t, h, rgba);
-    fill_rect(fb, fb_w, fb_h, x + w - t, y, t, h, rgba);
+    fill_rect_clipped(fb, fb_w, fb_h, clip, x, y, w, t, rgba);
+    fill_rect_clipped(fb, fb_w, fb_h, clip, x, y + h - t, w, t, rgba);
+    fill_rect_clipped(fb, fb_w, fb_h, clip, x, y, t, h, rgba);
+    fill_rect_clipped(fb, fb_w, fb_h, clip, x + w - t, y, t, h, rgba);
 }
 
 static bool ui_is_ident_ch(char c) {
@@ -1171,17 +1643,18 @@ static bool ui_tok_is_kw(const char* s, size_t len) {
     return false;
 }
 
-static void render_code_line_highlighted(uint32_t*               fb,
-                                         uint32_t                fb_w,
-                                         uint32_t                fb_h,
-                                         int32_t                 x,
-                                         int32_t                 y,
-                                         int32_t                 max_w,
-                                         const char*             line,
-                                         size_t                  len,
-                                         const nomos_ui_theme_t* th,
-                                         bool                    light_theme,
-                                         int32_t                 s) {
+static void render_code_line_highlighted(uint32_t*                fb,
+                                         uint32_t                 fb_w,
+                                         uint32_t                 fb_h,
+                                         const nomos_clip_rect_t* clip,
+                                         int32_t                  x,
+                                         int32_t                  y,
+                                         int32_t                  max_w,
+                                         const char*              line,
+                                         size_t                   len,
+                                         const nomos_ui_theme_t*  th,
+                                         bool                     light_theme,
+                                         int32_t                  s) {
     int32_t  cw      = NOMOS_FONT_W * s;
     int32_t  end_x   = x + max_w;
     uint32_t c_kw    = light_theme ? 0xFF9E2B68U : 0xFFC792EAU;
@@ -1197,23 +1670,22 @@ static void render_code_line_highlighted(uint32_t*               fb,
             break;
         }
         char ch = line[i];
-        /* Comments: `//...` or `;...` (when `;` is Scheme comment — check if preceded by space/start) */
         if ((ch == '/' && i + 1U < len && line[i + 1U] == '/') || (ch == ';' && (i == 0U || line[i - 1U] == ' '))) {
             while (i < len) {
                 px = x + (int32_t)i * cw;
                 if (px + cw > end_x) {
                     break;
                 }
-                nomos_fb_draw_char_scaled(fb, fb_w, fb_h, px, y, line[i++], c_cmt, s);
+                nomos_fb_draw_char_clipped_s(fb, fb_w, fb_h, clip, px, y, line[i++], c_cmt, s);
             }
             break;
         }
         if (ch == '"') {
-            nomos_fb_draw_char_scaled(fb, fb_w, fb_h, px, y, line[i++], c_str, s);
+            nomos_fb_draw_char_clipped_s(fb, fb_w, fb_h, clip, px, y, line[i++], c_str, s);
             while (i < len) {
                 px = x + (int32_t)i * cw;
                 if (px + cw <= end_x) {
-                    nomos_fb_draw_char_scaled(fb, fb_w, fb_h, px, y, line[i], c_str, s);
+                    nomos_fb_draw_char_clipped_s(fb, fb_w, fb_h, clip, px, y, line[i], c_str, s);
                 }
                 if (line[i++] == '"') {
                     break;
@@ -1225,7 +1697,7 @@ static void render_code_line_highlighted(uint32_t*               fb,
             while (i < len && ui_is_ident_ch(line[i])) {
                 px = x + (int32_t)i * cw;
                 if (px + cw <= end_x) {
-                    nomos_fb_draw_char_scaled(fb, fb_w, fb_h, px, y, line[i], c_num, s);
+                    nomos_fb_draw_char_clipped_s(fb, fb_w, fb_h, clip, px, y, line[i], c_num, s);
                 }
                 i++;
             }
@@ -1240,14 +1712,14 @@ static void render_code_line_highlighted(uint32_t*               fb,
             for (size_t k = start; k < i; ++k) {
                 px = x + (int32_t)k * cw;
                 if (px + cw <= end_x) {
-                    nomos_fb_draw_char_scaled(fb, fb_w, fb_h, px, y, line[k], fg, s);
+                    nomos_fb_draw_char_clipped_s(fb, fb_w, fb_h, clip, px, y, line[k], fg, s);
                 }
             }
             continue;
         }
         uint32_t fg =
             (ch == '(' || ch == ')' || ch == '{' || ch == '}' || ch == '[' || ch == ']') ? c_delim : th->text_fg;
-        nomos_fb_draw_char_scaled(fb, fb_w, fb_h, px, y, ch, fg, s);
+        nomos_fb_draw_char_clipped_s(fb, fb_w, fb_h, clip, px, y, ch, fg, s);
         i++;
     }
 }
@@ -1255,6 +1727,7 @@ static void render_code_line_highlighted(uint32_t*               fb,
 static void render_text_editor_widget(const nomos_compositor_t* comp,
                                       uint32_t                  win_slot,
                                       const ndron_val_t*        buf_v,
+                                      const nomos_clip_rect_t*  win_clip,
                                       int32_t                   cx,
                                       int32_t                   cy,
                                       int32_t                   cw,
@@ -1266,17 +1739,27 @@ static void render_text_editor_widget(const nomos_compositor_t* comp,
                                       uint32_t*                 fb_rgba,
                                       uint32_t                  fb_w,
                                       uint32_t                  fb_h) {
+    nomos_clip_rect_t ed_clip = {
+        .x0 = (win_clip != NULL && win_clip->x0 > cx) ? win_clip->x0 : cx,
+        .y0 = (win_clip != NULL && win_clip->y0 > cy) ? win_clip->y0 : cy,
+        .x1 = (win_clip != NULL && win_clip->x1 < cx + cw) ? win_clip->x1 : (cx + cw),
+        .y1 = (win_clip != NULL && win_clip->y1 < cy + ch) ? win_clip->y1 : (cy + ch),
+    };
+    if (ed_clip.x0 >= ed_clip.x1 || ed_clip.y0 >= ed_clip.y1) {
+        return;
+    }
+
     bool     light     = (theme_id == NOMOS_THEME_PAPER);
     uint32_t ed_bg     = light ? 0xFFFAF6EEU : 0xFF131823U;
     uint32_t gut_bg    = light ? 0xFFEAE3D5U : 0xFF19202FU;
     uint32_t cur_ln_bg = light ? 0xFFEFE8D8U : 0xFF1F293DU;
     uint32_t gut_fg    = light ? 0xFF7A7265U : 0xFF647392U;
 
-    fill_rect(fb_rgba, fb_w, fb_h, cx, cy, cw, ch, ed_bg);
+    fill_rect_clipped(fb_rgba, fb_w, fb_h, &ed_clip, cx, cy, cw, ch, ed_bg);
     int32_t gutter_w = 42 * s;
     if (cw > gutter_w + 16 * s) {
-        fill_rect(fb_rgba, fb_w, fb_h, cx, cy, gutter_w, ch, gut_bg);
-        fill_rect(fb_rgba, fb_w, fb_h, cx + gutter_w, cy, s, ch, th->win_border);
+        fill_rect_clipped(fb_rgba, fb_w, fb_h, &ed_clip, cx, cy, gutter_w, ch, gut_bg);
+        fill_rect_clipped(fb_rgba, fb_w, fb_h, &ed_clip, cx + gutter_w, cy, s, ch, th->win_border);
     }
 
     const void* tb =
@@ -1310,39 +1793,60 @@ static void render_text_editor_widget(const nomos_compositor_t* comp,
                 }
                 int32_t ry = cy + 6 * s + r * row_h;
                 if (li == cur_ln) {
-                    fill_rect(fb_rgba, fb_w, fb_h, cx + gutter_w + s, ry - s, cw - gutter_w - 2 * s, row_h, cur_ln_bg);
+                    fill_rect_clipped(fb_rgba,
+                                      fb_w,
+                                      fb_h,
+                                      &ed_clip,
+                                      cx + gutter_w + s,
+                                      ry - s,
+                                      cw - gutter_w - 2 * s,
+                                      row_h,
+                                      cur_ln_bg);
                 }
 
-                /* Right-aligned 1-indexed line number in gutter */
                 char    nbuf[12];
                 size_t  nl = ui_fmt_i64(nbuf, sizeof(nbuf), (int64_t)li + 1);
                 int32_t nx = cx + gutter_w - ((int32_t)nl + 1) * NOMOS_FONT_W * s;
                 if (nx < cx + 4 * s) {
                     nx = cx + 4 * s;
                 }
-                nomos_fb_draw_text_scaled(
-                    fb_rgba, fb_w, fb_h, nx, ry, gutter_w - 4 * s, nbuf, li == cur_ln ? th->accent : gut_fg, s);
+                nomos_fb_draw_text_clipped_s(fb_rgba,
+                                             fb_w,
+                                             fb_h,
+                                             &ed_clip,
+                                             nx,
+                                             ry,
+                                             gutter_w - 4 * s,
+                                             nbuf,
+                                             li == cur_ln ? th->accent : gut_fg,
+                                             s);
 
                 const ndron_val_t* lv   = ndron_list_get(lines_v, li);
                 uint32_t           slen = 0U;
                 const uint8_t*     sptr = ndron_bytes_ptr(lv, &slen);
                 if (sptr != NULL && slen > 0U) {
                     render_code_line_highlighted(
-                        fb_rgba, fb_w, fb_h, code_x, ry, code_w, (const char*)sptr, slen, th, light, s);
+                        fb_rgba, fb_w, fb_h, &ed_clip, code_x, ry, code_w, (const char*)sptr, slen, th, light, s);
                 }
 
-                /* Blinking beam caret on active cursor position */
                 if (li == cur_ln && (!focused || ((anim_tick / 18U) & 1U) == 0U)) {
                     int32_t caret_x = code_x + (int32_t)cur_cl * NOMOS_FONT_W * s;
                     if (caret_x + 2 * s <= code_x + code_w) {
-                        fill_rect(
-                            fb_rgba, fb_w, fb_h, caret_x, ry, focused ? (2 * s) : s, NOMOS_FONT_H * s, th->accent);
+                        fill_rect_clipped(fb_rgba,
+                                          fb_w,
+                                          fb_h,
+                                          &ed_clip,
+                                          caret_x,
+                                          ry,
+                                          focused ? (2 * s) : s,
+                                          NOMOS_FONT_H * s,
+                                          th->accent);
                     }
                 }
             }
         }
     }
-    stroke_rect_scaled(fb_rgba, fb_w, fb_h, cx, cy, cw, ch, s, th->win_border);
+    stroke_rect_clipped(fb_rgba, fb_w, fb_h, win_clip, cx, cy, cw, ch, s, th->win_border);
 }
 
 static nomos_status_t render_windows_internal(const nomos_compositor_t* comp,
@@ -1363,13 +1867,13 @@ static nomos_status_t render_windows_internal(const nomos_compositor_t* comp,
     nomos_ui_theme_t th = nomos_ui_get_theme(theme_id);
     fill_rect(fb_rgba, fb_w, fb_h, 0, 0, (int32_t)fb_w, (int32_t)fb_h, th.desktop_bg);
 
-    /* Find topmost window under `(hover_x, hover_y)` so occluded windows don't show hover highlights! */
+    /* Find topmost visible window under `(hover_x, hover_y)` */
     uint32_t hovered_win = 0U;
     if (desktop_chrome && hover_x >= 0 && hover_y >= 0) {
         for (uint32_t z = comp->z_count; z >= 1U; --z) {
             uint32_t sl = comp->z_order[z - 1U];
             int32_t  wx = 0, wy = 0, ww = 0, wh = 0;
-            if (sl > 0U && sl < NOMOS_UI_MAX_WINDOWS && comp->windows[sl].active &&
+            if (comp_win_on_active_ws(comp, sl) &&
                 comp_read_win_frame(comp, sl, NULL, NULL, NULL, &wx, &wy, &ww, &wh)) {
                 if (hover_x >= wx && hover_x < wx + ww && hover_y >= wy && hover_y < wy + wh) {
                     hovered_win = sl;
@@ -1379,10 +1883,48 @@ static nomos_status_t render_windows_internal(const nomos_compositor_t* comp,
         }
     }
 
+    /* Render subtle draggable split-divider handles when in Tiled mode with 2+ visible windows */
+    if (desktop_chrome && comp->wm_enabled && comp->wm_mode == NOMOS_WM_TILED) {
+        uint32_t vis[NOMOS_UI_MAX_WINDOWS];
+        uint32_t n = comp_collect_ws_windows(comp, vis);
+        if (n >= 2U) {
+            int32_t pad     = 8 * s;
+            int32_t gap     = 10 * s;
+            int32_t top_y   = 27 * s + pad;
+            int32_t area_w  = comp->screen_w - 2 * pad;
+            int32_t area_h  = comp->screen_h - top_y - pad;
+            int32_t left_w  = ((area_w - gap) * comp->split_x_permille) / 1000;
+            int32_t split_x = pad + left_w;
+            bool    hov_v   = (hover_x >= split_x - 3 * s && hover_x <= split_x + gap + 3 * s && hover_y >= top_y);
+            fill_rect(fb_rgba,
+                      fb_w,
+                      fb_h,
+                      split_x + gap / 2 - s,
+                      top_y + area_h / 2 - 24 * s,
+                      2 * s,
+                      48 * s,
+                      (hov_v || comp->drag_kind == COMP_DRAG_SPLIT_V) ? th.accent : th.win_border);
+            if (n >= 3U) {
+                int32_t top_h   = ((area_h - gap) * comp->split_y_permille) / 1000;
+                int32_t split_y = top_y + top_h;
+                bool    hov_h   = (hover_x >= pad && hover_x < split_x && hover_y >= split_y - 3 * s &&
+                                   hover_y <= split_y + gap + 3 * s);
+                fill_rect(fb_rgba,
+                          fb_w,
+                          fb_h,
+                          pad + left_w / 2 - 24 * s,
+                          split_y + gap / 2 - s,
+                          48 * s,
+                          2 * s,
+                          (hov_h || comp->drag_kind == COMP_DRAG_SPLIT_H) ? th.accent : th.win_border);
+            }
+        }
+    }
+
     uint32_t drawn = 0U;
     for (uint32_t z = 0U; z < comp->z_count; ++z) {
         uint32_t sl = comp->z_order[z];
-        if (sl == 0U || sl >= NOMOS_UI_MAX_WINDOWS || !comp->windows[sl].active) {
+        if (!comp_win_on_active_ws(comp, sl)) {
             continue;
         }
         const void* arena  = NULL;
@@ -1400,7 +1942,7 @@ static nomos_status_t render_windows_internal(const nomos_compositor_t* comp,
         const ndron_val_t* fmap    = ndron_tagged_inner(ndron_root(arena));
         const ndron_val_t* title_v = ndron_map_get_kw(arena, fmap, ":title");
 
-        if (desktop_chrome) {
+        if (desktop_chrome && (!comp->wm_enabled || comp->wm_mode == NOMOS_WM_FLOAT)) {
             fill_rect(fb_rgba, fb_w, fb_h, wx + 6 * s, wy + 6 * s, ww, wh, 0xFF080B10U);
         }
 
@@ -1413,14 +1955,15 @@ static nomos_status_t render_windows_internal(const nomos_compositor_t* comp,
             fill_rect(fb_rgba, fb_w, fb_h, wx, wy + 23 * s, ww, s, th.accent);
         }
 
+        nomos_clip_rect_t hdr_clip = {.x0 = wx + 2 * s, .y0 = wy, .x1 = wx + ww - 2 * s, .y1 = wy + 24 * s};
         if (title_v != NULL && title_v->kind == (uint8_t)NDRON_STRING && ww > 24 * s) {
             uint32_t       tlen = 0U;
             const uint8_t* tptr = ndron_bytes_ptr(title_v, &tlen);
             char           tbuf[80];
             ui_strlcpy(tbuf, sizeof(tbuf), (const char*)tptr, tlen);
-            nomos_fb_draw_text_scaled(fb_rgba, fb_w, fb_h, wx + 10 * s, wy + 4 * s, ww - 36 * s, tbuf, th.text_fg, s);
+            nomos_fb_draw_text_clipped_s(
+                fb_rgba, fb_w, fb_h, &hdr_clip, wx + 10 * s, wy + 4 * s, ww - 36 * s, tbuf, th.text_fg, s);
         }
-        /* Subtle titlebar drag-grip indicator dots on desktop windows */
         if (desktop_chrome && ww > 80 * s) {
             uint32_t grip_c = is_focus ? th.accent : th.win_border;
             for (int32_t d = 0; d < 3; ++d) {
@@ -1428,97 +1971,148 @@ static nomos_status_t render_windows_internal(const nomos_compositor_t* comp,
             }
         }
 
+        /* Strict client-interior clipping rect: widgets CANNOT bleed past window border! */
+        nomos_clip_rect_t client_clip = {
+            .x0 = wx + s,
+            .y0 = wy + 24 * s,
+            .x1 = wx + ww - s,
+            .y1 = wy + wh - s,
+        };
+
         const ndron_val_t* widgets = ndron_map_get_kw(arena, fmap, ":widgets");
-        if (widgets == NULL || widgets->kind != (uint8_t)NDRON_LIST) {
-            continue;
+        if (widgets != NULL && widgets->kind == (uint8_t)NDRON_LIST && client_clip.x0 < client_clip.x1 &&
+            client_clip.y0 < client_clip.y1) {
+            for (uint32_t i = 0U; i < widgets->sym_or_len; ++i) {
+                const ndron_val_t* wmap    = ndron_tagged_inner(ndron_list_get(widgets, i));
+                const ndron_val_t* wb      = ndron_map_get_kw(arena, wmap, ":bounds");
+                const ndron_val_t* role_v  = ndron_map_get_kw(arena, wmap, ":role");
+                const ndron_val_t* label_v = ndron_map_get_kw(arena, wmap, ":label");
+                const ndron_val_t* val_v   = ndron_map_get_kw(arena, wmap, ":value");
+                const ndron_val_t* rng_v   = ndron_map_get_kw(arena, wmap, ":range");
+                const ndron_val_t* buf_v   = ndron_map_get_kw(arena, wmap, ":buffer");
+                if (wb == NULL || wb->sym_or_len < 4U || role_v == NULL) {
+                    continue;
+                }
+                int32_t     cx   = (int32_t)ndron_list_get(wb, 0U)->as.i64 + off_x;
+                int32_t     cy   = (int32_t)ndron_list_get(wb, 1U)->as.i64 + off_y;
+                int32_t     cw   = (int32_t)ndron_list_get(wb, 2U)->as.i64;
+                int32_t     ch   = (int32_t)ndron_list_get(wb, 3U)->as.i64;
+                const char* role = ndron_sym_lookup(arena, role_v->sym_or_len, NULL);
+
+                char lbuf[160];
+                lbuf[0] = '\0';
+                if (label_v != NULL && label_v->kind == (uint8_t)NDRON_STRING) {
+                    uint32_t       llen = 0U;
+                    const uint8_t* lptr = ndron_bytes_ptr(label_v, &llen);
+                    ui_strlcpy(lbuf, sizeof(lbuf), (const char*)lptr, llen);
+                }
+                bool hovered = desktop_chrome && (hovered_win == sl) &&
+                               (hover_x >= cx && hover_x < cx + cw && hover_y >= cy && hover_y < cy + ch);
+
+                if (ui_streq(role, "text-editor")) {
+                    render_text_editor_widget(comp,
+                                              sl,
+                                              buf_v,
+                                              &client_clip,
+                                              cx,
+                                              cy,
+                                              cw,
+                                              ch,
+                                              theme_id,
+                                              &th,
+                                              anim_tick,
+                                              s,
+                                              fb_rgba,
+                                              fb_w,
+                                              fb_h);
+                } else if (ui_streq(role, "label")) {
+                    uint32_t fg = (rng_v != NULL && rng_v->sym_or_len >= 3U && ndron_list_get(rng_v, 2U)->as.i64 != 0)
+                                      ? (uint32_t)ndron_list_get(rng_v, 2U)->as.i64
+                                      : th.text_fg;
+                    nomos_fb_draw_text_clipped_s(
+                        fb_rgba, fb_w, fb_h, &client_clip, cx + 2 * s, cy, cw - 4 * s, lbuf, fg, s);
+                } else if (ui_streq(role, "canvas") && rng_v != NULL && rng_v->sym_or_len >= 3U) {
+                    uint32_t canvas_bg = (uint32_t)ndron_list_get(rng_v, 2U)->as.i64;
+                    fill_rect_clipped(
+                        fb_rgba, fb_w, fb_h, &client_clip, cx, cy, cw, ch, canvas_bg != 0U ? canvas_bg : th.accent);
+                    stroke_rect_clipped(fb_rgba, fb_w, fb_h, &client_clip, cx, cy, cw, ch, s, th.win_border);
+                    if (desktop_chrome && cw >= 64 * s && ch >= 32 * s) {
+                        int32_t bars  = 24;
+                        int32_t bar_w = (cw - 20 * s) / bars;
+                        for (int32_t b = 0; b < bars; ++b) {
+                            uint32_t wave = ((uint32_t)b * 29U + anim_tick * 4U) & 63U;
+                            int32_t  amp  = (wave < 32U) ? (int32_t)wave : (int32_t)(63U - wave);
+                            int32_t  bh   = 6 * s + (amp * (ch - 28 * s)) / 32;
+                            int32_t  bx   = cx + 10 * s + b * bar_w;
+                            int32_t  by   = cy + ch - 6 * s - bh;
+                            fill_rect_clipped(fb_rgba, fb_w, fb_h, &client_clip, bx, by, bar_w - 3 * s, bh, th.accent);
+                        }
+                        nomos_fb_draw_text_clipped_s(fb_rgba,
+                                                     fb_w,
+                                                     fb_h,
+                                                     &client_clip,
+                                                     cx + 6 * s,
+                                                     cy + 4 * s,
+                                                     cw - 12 * s,
+                                                     lbuf,
+                                                     0xFFFFFFFFU,
+                                                     s);
+                    }
+                } else if (ui_streq(role, "slider") && rng_v != NULL && rng_v->sym_or_len >= 2U) {
+                    fill_rect_clipped(fb_rgba, fb_w, fb_h, &client_clip, cx, cy, cw, ch, th.widget_bg);
+                    int64_t lo  = ndron_list_get(rng_v, 0U)->as.i64;
+                    int64_t hi  = ndron_list_get(rng_v, 1U)->as.i64;
+                    int64_t cur = val_v != NULL ? val_v->as.i64 : lo;
+                    if (hi > lo && cur > lo) {
+                        int32_t fill_w = (int32_t)(((cur - lo) * cw) / (hi - lo));
+                        fill_rect_clipped(fb_rgba, fb_w, fb_h, &client_clip, cx, cy, fill_w, ch, th.accent);
+                    }
+                    stroke_rect_clipped(
+                        fb_rgba, fb_w, fb_h, &client_clip, cx, cy, cw, ch, s, hovered ? th.text_fg : th.win_border);
+                    if (ch >= 18 * s && cw >= 32 * s) {
+                        char   sline[184];
+                        size_t ll = ui_strlen(lbuf);
+                        ui_strlcpy(sline, sizeof(sline), lbuf, ll);
+                        if (ll + 3U < sizeof(sline)) {
+                            sline[ll++] = ':';
+                            sline[ll++] = ' ';
+                            (void)ui_fmt_i64(sline + ll, sizeof(sline) - ll, cur);
+                        }
+                        nomos_fb_draw_text_clipped_s(fb_rgba,
+                                                     fb_w,
+                                                     fb_h,
+                                                     &client_clip,
+                                                     cx + 6 * s,
+                                                     cy + 4 * s,
+                                                     cw - 12 * s,
+                                                     sline,
+                                                     th.text_fg,
+                                                     s);
+                    }
+                } else {
+                    bool     active = (val_v != NULL && val_v->as.i64 != 0);
+                    uint32_t bg     = active ? th.accent : (hovered ? th.header_bg : th.widget_bg);
+                    fill_rect_clipped(fb_rgba, fb_w, fb_h, &client_clip, cx, cy, cw, ch, bg);
+                    stroke_rect_clipped(
+                        fb_rgba, fb_w, fb_h, &client_clip, cx, cy, cw, ch, s, hovered ? th.accent : th.win_border);
+                    if (ch >= 18 * s && cw >= 16 * s) {
+                        int32_t text_w = (int32_t)ui_strlen(lbuf) * NOMOS_FONT_W * s;
+                        int32_t tx     = (text_w + 12 * s < cw) ? (cx + (cw - text_w) / 2) : (cx + 6 * s);
+                        nomos_fb_draw_text_clipped_s(
+                            fb_rgba, fb_w, fb_h, &client_clip, tx, cy + 4 * s, cw - 8 * s, lbuf, th.text_fg, s);
+                    }
+                }
+                drawn++;
+            }
         }
-        for (uint32_t i = 0U; i < widgets->sym_or_len; ++i) {
-            const ndron_val_t* wmap    = ndron_tagged_inner(ndron_list_get(widgets, i));
-            const ndron_val_t* wb      = ndron_map_get_kw(arena, wmap, ":bounds");
-            const ndron_val_t* role_v  = ndron_map_get_kw(arena, wmap, ":role");
-            const ndron_val_t* label_v = ndron_map_get_kw(arena, wmap, ":label");
-            const ndron_val_t* val_v   = ndron_map_get_kw(arena, wmap, ":value");
-            const ndron_val_t* rng_v   = ndron_map_get_kw(arena, wmap, ":range");
-            const ndron_val_t* buf_v   = ndron_map_get_kw(arena, wmap, ":buffer");
-            if (wb == NULL || wb->sym_or_len < 4U || role_v == NULL) {
-                continue;
-            }
-            int32_t     cx   = (int32_t)ndron_list_get(wb, 0U)->as.i64 + off_x;
-            int32_t     cy   = (int32_t)ndron_list_get(wb, 1U)->as.i64 + off_y;
-            int32_t     cw   = (int32_t)ndron_list_get(wb, 2U)->as.i64;
-            int32_t     ch   = (int32_t)ndron_list_get(wb, 3U)->as.i64;
-            const char* role = ndron_sym_lookup(arena, role_v->sym_or_len, NULL);
 
-            char lbuf[104];
-            lbuf[0] = '\0';
-            if (label_v != NULL && label_v->kind == (uint8_t)NDRON_STRING) {
-                uint32_t       llen = 0U;
-                const uint8_t* lptr = ndron_bytes_ptr(label_v, &llen);
-                ui_strlcpy(lbuf, sizeof(lbuf), (const char*)lptr, llen);
+        /* Draw diagonal bottom-right corner resize grip in Float mode */
+        if (desktop_chrome && (!comp->wm_enabled || comp->wm_mode == NOMOS_WM_FLOAT) && ww > 64 * s && wh > 64 * s) {
+            uint32_t rc = is_focus ? th.accent : th.win_border;
+            for (int32_t k = 0; k < 3; ++k) {
+                int32_t len = (3 - k) * 4 * s;
+                fill_rect(fb_rgba, fb_w, fb_h, wx + ww - 4 * s - len, wy + wh - (4 + k * 4) * s, len, s, rc);
             }
-            bool hovered = desktop_chrome && (hovered_win == sl) &&
-                           (hover_x >= cx && hover_x < cx + cw && hover_y >= cy && hover_y < cy + ch);
-
-            if (ui_streq(role, "text-editor")) {
-                render_text_editor_widget(
-                    comp, sl, buf_v, cx, cy, cw, ch, theme_id, &th, anim_tick, s, fb_rgba, fb_w, fb_h);
-            } else if (ui_streq(role, "label")) {
-                uint32_t fg = (rng_v != NULL && rng_v->sym_or_len >= 3U && ndron_list_get(rng_v, 2U)->as.i64 != 0)
-                                  ? (uint32_t)ndron_list_get(rng_v, 2U)->as.i64
-                                  : th.text_fg;
-                nomos_fb_draw_text_scaled(fb_rgba, fb_w, fb_h, cx + 2 * s, cy, cw - 4 * s, lbuf, fg, s);
-            } else if (ui_streq(role, "canvas") && rng_v != NULL && rng_v->sym_or_len >= 3U) {
-                uint32_t canvas_bg = (uint32_t)ndron_list_get(rng_v, 2U)->as.i64;
-                fill_rect(fb_rgba, fb_w, fb_h, cx, cy, cw, ch, canvas_bg != 0U ? canvas_bg : th.accent);
-                stroke_rect_scaled(fb_rgba, fb_w, fb_h, cx, cy, cw, ch, s, th.win_border);
-                if (desktop_chrome && cw >= 64 * s && ch >= 32 * s) {
-                    int32_t bars  = 24;
-                    int32_t bar_w = (cw - 20 * s) / bars;
-                    for (int32_t b = 0; b < bars; ++b) {
-                        uint32_t wave = ((uint32_t)b * 29U + anim_tick * 4U) & 63U;
-                        int32_t  amp  = (wave < 32U) ? (int32_t)wave : (int32_t)(63U - wave);
-                        int32_t  bh   = 6 * s + (amp * (ch - 28 * s)) / 32;
-                        int32_t  bx   = cx + 10 * s + b * bar_w;
-                        int32_t  by   = cy + ch - 6 * s - bh;
-                        fill_rect(fb_rgba, fb_w, fb_h, bx, by, bar_w - 3 * s, bh, th.accent);
-                    }
-                    nomos_fb_draw_text_scaled(
-                        fb_rgba, fb_w, fb_h, cx + 6 * s, cy + 4 * s, cw - 12 * s, lbuf, 0xFFFFFFFFU, s);
-                }
-            } else if (ui_streq(role, "slider") && rng_v != NULL && rng_v->sym_or_len >= 2U) {
-                fill_rect(fb_rgba, fb_w, fb_h, cx, cy, cw, ch, th.widget_bg);
-                int64_t lo  = ndron_list_get(rng_v, 0U)->as.i64;
-                int64_t hi  = ndron_list_get(rng_v, 1U)->as.i64;
-                int64_t cur = val_v != NULL ? val_v->as.i64 : lo;
-                if (hi > lo && cur > lo) {
-                    int32_t fill_w = (int32_t)(((cur - lo) * cw) / (hi - lo));
-                    fill_rect(fb_rgba, fb_w, fb_h, cx, cy, fill_w, ch, th.accent);
-                }
-                stroke_rect_scaled(fb_rgba, fb_w, fb_h, cx, cy, cw, ch, s, hovered ? th.text_fg : th.win_border);
-                if (ch >= 18 * s && cw >= 32 * s) {
-                    char   sline[120];
-                    size_t ll = ui_strlen(lbuf);
-                    ui_strlcpy(sline, sizeof(sline), lbuf, ll);
-                    if (ll + 3U < sizeof(sline)) {
-                        sline[ll++] = ':';
-                        sline[ll++] = ' ';
-                        (void)ui_fmt_i64(sline + ll, sizeof(sline) - ll, cur);
-                    }
-                    nomos_fb_draw_text_scaled(
-                        fb_rgba, fb_w, fb_h, cx + 6 * s, cy + 4 * s, cw - 12 * s, sline, th.text_fg, s);
-                }
-            } else {
-                bool     active = (val_v != NULL && val_v->as.i64 != 0);
-                uint32_t bg     = active ? th.accent : (hovered ? th.header_bg : th.widget_bg);
-                fill_rect(fb_rgba, fb_w, fb_h, cx, cy, cw, ch, bg);
-                stroke_rect_scaled(fb_rgba, fb_w, fb_h, cx, cy, cw, ch, s, hovered ? th.accent : th.win_border);
-                if (ch >= 18 * s && cw >= 16 * s) {
-                    int32_t text_w = (int32_t)ui_strlen(lbuf) * NOMOS_FONT_W * s;
-                    int32_t tx     = (text_w + 12 * s < cw) ? (cx + (cw - text_w) / 2) : (cx + 6 * s);
-                    nomos_fb_draw_text_scaled(fb_rgba, fb_w, fb_h, tx, cy + 4 * s, cw - 8 * s, lbuf, th.text_fg, s);
-                }
-            }
-            drawn++;
         }
     }
     if (widgets_drawn_out != NULL) {
@@ -1556,10 +2150,40 @@ nomos_status_t nomos_compositor_render_desktop(const nomos_compositor_t* comp,
     }
     nomos_ui_theme_t th = nomos_ui_get_theme(theme_id);
 
-    /* Top OS System Bar (26 * s px) */
+    /* Top OS System Bar (26 * s px) with clickable Workspaces 1..4 & Tiled/Float Mode Pills */
     fill_rect(fb_rgba, fb_w, fb_h, 0, 0, (int32_t)fb_w, 26 * s, th.header_bg);
     fill_rect(fb_rgba, fb_w, fb_h, 0, 26 * s, (int32_t)fb_w, s, th.accent);
-    if (status_left != NULL) {
+
+    if (comp->wm_enabled && fb_w >= 640U) {
+        static const char WS_LABELS[4][10] = {"1:Split", "2:Shell", "3:Bred", "4:Studio"};
+        if (status_left != NULL) {
+            nomos_fb_draw_text_scaled(fb_rgba, fb_w, fb_h, 12 * s, 5 * s, 118 * s, status_left, th.text_fg, s);
+        }
+        for (uint32_t p = 0U; p < 6U; ++p) {
+            int32_t     pw  = 0;
+            int32_t     px  = comp_topbar_pill_x(s, p, &pw);
+            int32_t     py  = 3 * s;
+            int32_t     ph  = 20 * s;
+            bool        sel = (p < 4U) && (comp->active_workspace == p);
+            bool        hov = (cursor_x >= px && cursor_x < px + pw && cursor_y >= py && cursor_y < py + ph);
+            const char* lbl = NULL;
+            if (p < 4U) {
+                lbl = WS_LABELS[p];
+            } else if (p == 4U) {
+                lbl = (comp->wm_mode == NOMOS_WM_TILED) ? "WM: Tiled" : "WM: Float";
+            } else {
+                lbl = "Focus >";
+            }
+            uint32_t bg = sel ? th.accent : (hov ? th.win_bg : th.widget_bg);
+            fill_rect(fb_rgba, fb_w, fb_h, px, py, pw, ph, bg);
+            stroke_rect_clipped(
+                fb_rgba, fb_w, fb_h, NULL, px, py, pw, ph, s, (sel || hov) ? th.text_fg : th.win_border);
+            int32_t tw = (int32_t)ui_strlen(lbl) * NOMOS_FONT_W * s;
+            int32_t tx = px + (pw - tw) / 2;
+            nomos_fb_draw_text_scaled(
+                fb_rgba, fb_w, fb_h, tx, py + 2 * s, pw - 4 * s, lbl, sel ? 0xFFFFFFFFU : th.text_fg, s);
+        }
+    } else if (status_left != NULL) {
         nomos_fb_draw_text_scaled(
             fb_rgba, fb_w, fb_h, 12 * s, 5 * s, (int32_t)fb_w / 2 + 120 * s, status_left, th.text_fg, s);
     }

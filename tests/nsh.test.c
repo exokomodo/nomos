@@ -118,6 +118,20 @@ int main(void) {
     CHECK(nomos_nsh_eval_line(&sh, "query-tag 'Package | count", &rv) == NSH_OK);
     CHECK(nomos_nsh_as_int(&sh, rv) == 3);
 
-    printf("All M4/M9 nsh Lisp-1 shell, C23/Scheme -> NIR compiler, and pipeline tests passed.\n");
+    /* 6. M12: Compiled `^Package`s are ALSO auto-bound directly as Lisp-1 commands in `nsh`! */
+    CHECK(nomos_nsh_eval_line(&sh, "fib-c23 12 | add 6", &rv) == NSH_OK);
+    CHECK(nomos_nsh_as_int(&sh, rv) == 150);
+    CHECK(nomos_nsh_eval_line(&sh, "sum-sq 10", &rv) == NSH_OK);
+    CHECK(nomos_nsh_as_int(&sh, rv) == 385);
+    CHECK(nomos_nsh_eval_line(&sh, "100 | tri-scm", &rv) == NSH_OK);
+    CHECK(nomos_nsh_as_int(&sh, rv) == 5050);
+
+    /* Re-initializing a fresh `nsh` instance over `stored` auto-syncs all persisted packages! */
+    nomos_nsh_t sh_reboot;
+    nomos_nsh_init(&sh_reboot, &k, &store, nsh_pid, nsh_root);
+    CHECK(nomos_nsh_eval_line(&sh_reboot, "fib-c23 13", &rv) == NSH_OK);
+    CHECK(nomos_nsh_as_int(&sh_reboot, rv) == 233);
+
+    printf("All M4/M9/M12 nsh Lisp-1 shell, C23/Scheme -> NIR compiler, and pipeline tests passed.\n");
     return 0;
 }

@@ -334,9 +334,114 @@ static void test_draggable_z_ordered_windows_and_bred_ide(void) {
     CHECK(drawn == 2U);
 }
 
+static void test_window_clipping_tiling_wm_and_workspaces(void) {
+    nomos_kernel_t k;
+    uint32_t       init_pid = 0U;
+    CHECK(nomos_kernel_init(&k, g_m10_slabs, 48U, &init_pid) == NOMOS_OK);
+
+    uint32_t comp_pid = 0U, w1_pid = 0U, w2_pid = 0U;
+    CHECK(nomos_sys_spawn(&k, init_pid, "comp", NOMOS_CAP_INVALID, NOMOS_XFER_MOVE, &comp_pid, NULL, NULL) ==
+          NOMOS_OK);
+    CHECK(nomos_sys_spawn(&k, init_pid, "nsh-w", NOMOS_CAP_INVALID, NOMOS_XFER_MOVE, &w1_pid, NULL, NULL) == NOMOS_OK);
+    CHECK(nomos_sys_spawn(&k, init_pid, "bred-w", NOMOS_CAP_INVALID, NOMOS_XFER_MOVE, &w2_pid, NULL, NULL) ==
+          NOMOS_OK);
+
+    nomos_compositor_t comp;
+    nomos_compositor_init(&comp, &k, comp_pid);
+
+    nomos_cap_t s1w = 0, s1r = 0, s1c = 0, e1s = 0, e1b = 0, e1r = 0;
+    CHECK(nomos_sys_slot_create(&k, w1_pid, &s1w, &s1r) == NOMOS_OK);
+    CHECK(nomos_sys_slot_share_reader(&k, w1_pid, s1r, comp_pid, &s1c) == NOMOS_OK);
+    CHECK(nomos_sys_chan_create(&k, comp_pid, 8U, &e1s, &e1b) == NOMOS_OK);
+    CHECK(nomos_sys_chan_grant_ep(&k, comp_pid, e1b, w1_pid, &e1r) == NOMOS_OK);
+    CHECK(nomos_compositor_register_window(&comp, w1_pid, s1c, e1s, NULL, NULL) == NOMOS_OK);
+    nomos_ui_client_t ui1;
+    nomos_ui_client_init(&ui1, &k, w1_pid, s1w, e1r);
+
+    /* 1. Strict client-interior pixel clipping: 10 wide labels inside a 110x70 window MUST NOT bleed outside! */
+    const int32_t wx = 40, wy = 40, ww = 110, wh = 70;
+    nomos_ui_begin(&ui1, "Clipped Shell", wx, wy, ww, wh);
+    for (int i = 0; i < 10; ++i) {
+        nomos_ui_label(&ui1, ":overflow", "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX", 0xFFFF3366U);
+    }
+    CHECK(nomos_ui_end(&ui1, NULL) == NOMOS_OK);
+
+    uint32_t         clip_fb[320 * 240];
+    nomos_ui_theme_t th = nomos_ui_get_theme(NOMOS_THEME_MIDNIGHT);
+    CHECK(nomos_compositor_render_rgba(&comp, NOMOS_THEME_MIDNIGHT, clip_fb, 320U, 240U, NULL) == NOMOS_OK);
+    for (int32_t py = 0; py < 240; ++py) {
+        for (int32_t px = 0; px < 320; ++px) {
+            bool inside_win_or_border = (px >= wx - 1 && px < wx + ww + 1 && py >= wy - 1 && py < wy + wh + 1);
+            if (!inside_win_or_border) {
+                CHECK(clip_fb[(uint32_t)py * 320U + (uint32_t)px] == th.desktop_bg);
+            }
+        }
+    }
+
+    /* 2. Register Window 2, enable 4-Workspace Tiling WM (800x600), and verify Tiled layout + Splitter Resize! */
+    nomos_cap_t s2w = 0, s2r = 0, s2c = 0, e2s = 0, e2b = 0, e2r = 0;
+    CHECK(nomos_sys_slot_create(&k, w2_pid, &s2w, &s2r) == NOMOS_OK);
+    CHECK(nomos_sys_slot_share_reader(&k, w2_pid, s2r, comp_pid, &s2c) == NOMOS_OK);
+    CHECK(nomos_sys_chan_create(&k, comp_pid, 8U, &e2s, &e2b) == NOMOS_OK);
+    CHECK(nomos_sys_chan_grant_ep(&k, comp_pid, e2b, w2_pid, &e2r) == NOMOS_OK);
+    CHECK(nomos_compositor_register_window(&comp, w2_pid, s2c, e2s, NULL, NULL) == NOMOS_OK);
+    nomos_ui_client_t ui2;
+    nomos_ui_client_init(&ui2, &k, w2_pid, s2w, e2r);
+    nomos_ui_begin(&ui2, "Bred", 300, 50, 260, 200);
+    nomos_ui_label(&ui2, ":b", "code", 0U);
+    CHECK(nomos_ui_end(&ui2, NULL) == NOMOS_OK);
+
+    nomos_compositor_enable_wm(&comp, 800, 600, NOMOS_WM_TILED);
+    CHECK(nomos_compositor_set_window_workspaces(&comp, 1U, (uint8_t)((1U << 0) | (1U << 1))));
+    CHECK(nomos_compositor_set_window_workspaces(&comp, 2U, (uint8_t)((1U << 0) | (1U << 2))));
+
+    int32_t r1x = 0, r1y = 0, r1w = 0, r1h = 0;
+    int32_t r2x = 0, r2y = 0, r2w = 0, r2h = 0;
+    bool    v1 = false, v2 = false;
+    CHECK(nomos_compositor_get_window_rect(&comp, 1U, &r1x, &r1y, &r1w, &r1h, &v1) && v1);
+    CHECK(nomos_compositor_get_window_rect(&comp, 2U, &r2x, &r2y, &r2w, &r2h, &v2) && v2);
+    CHECK(r1x < r2x && r1w > 400 && r2w > 280);
+
+    /* Drag vertical splitter rightwards to x=560 -> widens Window 1 and narrows Window 2! */
+    int32_t split_mid_x = r1x + r1w + 4;
+    bool    handled     = false;
+    CHECK(nomos_compositor_pointer_event(&comp, split_mid_x, 250, true, true, &handled) == NOMOS_OK && handled);
+    CHECK(nomos_compositor_pointer_event(&comp, 560, 250, true, false, &handled) == NOMOS_OK && handled);
+    CHECK(nomos_compositor_pointer_event(&comp, 560, 250, false, false, NULL) == NOMOS_OK);
+    int32_t r1w_after = 0, r2w_after = 0;
+    CHECK(nomos_compositor_get_window_rect(&comp, 1U, NULL, NULL, &r1w_after, NULL, NULL));
+    CHECK(nomos_compositor_get_window_rect(&comp, 2U, NULL, NULL, &r2w_after, NULL, NULL));
+    CHECK(r1w_after > r1w && r2w_after < r2w);
+
+    /* 3. Click Top-Bar Workspace 2 Pill (`2:Shell`, pill 1 at x=225, y=10) -> monocle fullscreen Window 1! */
+    CHECK(nomos_compositor_pointer_event(&comp, 225, 10, true, true, &handled) == NOMOS_OK && handled);
+    CHECK(nomos_compositor_pointer_event(&comp, 225, 10, false, false, NULL) == NOMOS_OK);
+    CHECK(comp.active_workspace == 1U);
+    CHECK(nomos_compositor_get_window_rect(&comp, 1U, NULL, NULL, &r1w, NULL, &v1) && v1 && r1w == 800 - 16);
+    CHECK(nomos_compositor_get_window_rect(&comp, 2U, NULL, NULL, NULL, NULL, &v2) && !v2);
+
+    /* 4. Switch to Float Mode and drag Window 1's bottom-right corner resize grip by (+50, +40)! */
+    (void)nomos_compositor_switch_workspace(&comp, 0U);
+    nomos_compositor_toggle_wm_mode(&comp);
+    CHECK(comp.wm_mode == NOMOS_WM_FLOAT);
+    (void)nomos_compositor_set_window_pos(&comp, 1U, 30, 50);
+    (void)nomos_compositor_set_window_size(&comp, 1U, 260, 180);
+
+    CHECK(nomos_compositor_pointer_event(&comp, 30 + 260 - 6, 50 + 180 - 6, true, true, &handled) == NOMOS_OK &&
+          handled);
+    CHECK(nomos_compositor_pointer_event(&comp, 30 + 260 - 6 + 50, 50 + 180 - 6 + 40, true, false, &handled) ==
+              NOMOS_OK &&
+          handled);
+    CHECK(nomos_compositor_pointer_event(&comp, 0, 0, false, false, NULL) == NOMOS_OK);
+    int32_t fw = 0, fh = 0;
+    CHECK(nomos_compositor_get_window_rect(&comp, 1U, NULL, NULL, &fw, &fh, NULL));
+    CHECK(fw == 310 && fh == 220);
+}
+
 int main(void) {
     test_sfnt_truetype_and_subpixel_vecfont();
     test_draggable_z_ordered_windows_and_bred_ide();
-    printf("All M10 TrueType/vector font, draggable Z-order compositor, and Bred ^TextBuffer tests passed.\n");
+    test_window_clipping_tiling_wm_and_workspaces();
+    printf("All M10/M12 vector font, clipping, tiling WM, workspace switcher, and Bred IDE tests passed.\n");
     return 0;
 }

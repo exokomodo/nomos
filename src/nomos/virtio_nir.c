@@ -785,6 +785,14 @@ void nomos_hid_process_event(nomos_hid_state_t* hid, const virtio_input_event_t*
                 nomos_hid_push_char(hid, (char)NOMOS_HID_KEY_END);
                 return;
             }
+            if (ev->code >= 59U && ev->code <= 62U /* F1..F4 -> Workspaces 1..4 */) {
+                nomos_hid_push_char(hid, (char)(NOMOS_HID_KEY_WS1 + (ev->code - 59U)));
+                return;
+            }
+            if (ev->code == 63U /* F5 -> Toggle Tiled/Floating WM */) {
+                nomos_hid_push_char(hid, (char)NOMOS_HID_KEY_WM_TOGGLE);
+                return;
+            }
             if (ev->code == 111U /* KEY_DELETE */) {
                 nomos_hid_push_char(hid, (char)NOMOS_HID_KEY_DEL_FWD);
                 return;
@@ -798,6 +806,14 @@ void nomos_hid_process_event(nomos_hid_state_t* hid, const virtio_input_event_t*
                 bool ctrl    = hid->ctrl_l || hid->ctrl_r;
                 char c       = shifted ? EVDEV_MAP_SHIFT[ev->code] : EVDEV_MAP_NORMAL[ev->code];
                 if (ctrl) {
+                    if (ev->code >= 2U && ev->code <= 5U /* Ctrl+1..4 -> Workspaces 1..4 */) {
+                        nomos_hid_push_char(hid, (char)(NOMOS_HID_KEY_WS1 + (ev->code - 2U)));
+                        return;
+                    }
+                    if (ev->code == 43U /* Ctrl+\ -> Toggle Tiled/Floating WM */) {
+                        nomos_hid_push_char(hid, (char)NOMOS_HID_KEY_WM_TOGGLE);
+                        return;
+                    }
                     if (c >= 'a' && c <= 'z') {
                         nomos_hid_push_char(hid, (char)(c - 'a' + 1));
                         return;

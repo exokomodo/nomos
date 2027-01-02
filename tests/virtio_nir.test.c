@@ -12,6 +12,34 @@
         }                                                                            \
     } while (0)
 
+static uint8_t g_mock_blk_sector7[512];
+
+static int64_t mock_blk_notify_fn(uintptr_t mmio_base, int64_t qidx) {
+    uint32_t* regs                      = (uint32_t*)mmio_base;
+    regs[VIRTIO_MMIO_QUEUE_NOTIFY / 4U] = (uint32_t)qidx;
+    uintptr_t dpa = ((uint64_t)regs[VIRTIO_MMIO_QUEUE_DESC_HIGH / 4U] << 32U) | regs[VIRTIO_MMIO_QUEUE_DESC_LOW / 4U];
+    uintptr_t upa = ((uint64_t)regs[VIRTIO_MMIO_QUEUE_USED_HIGH / 4U] << 32U) | regs[VIRTIO_MMIO_QUEUE_USED_LOW / 4U];
+    const virtq_desc_t*         desc = (const virtq_desc_t*)(uintptr_t)dpa;
+    virtq_used_t*               used = (virtq_used_t*)(uintptr_t)upa;
+    const virtio_blk_req_hdr_t* hdr  = (const virtio_blk_req_hdr_t*)(uintptr_t)desc[0].addr;
+    uint8_t*                    buf  = (uint8_t*)(uintptr_t)desc[1].addr;
+    uint8_t*                    st   = (uint8_t*)(uintptr_t)desc[2].addr;
+    if (hdr->sector == 7ULL && hdr->type == VIRTIO_BLK_T_OUT && (desc[1].flags & VIRTQ_DESC_F_WRITE) == 0U) {
+        memcpy(g_mock_blk_sector7, buf, 512U);
+        *st = 0U;
+    } else if (hdr->sector == 7ULL && hdr->type == VIRTIO_BLK_T_IN && (desc[1].flags & VIRTQ_DESC_F_WRITE) != 0U) {
+        memcpy(buf, g_mock_blk_sector7, 512U);
+        *st = 0U;
+    } else {
+        *st = 1U;
+    }
+    used->ring[0].id                        = 0U;
+    used->ring[0].len                       = 513U;
+    used->idx                               = 1U;
+    regs[VIRTIO_MMIO_INTERRUPT_STATUS / 4U] = 1U;
+    return 1;
+}
+
 static int64_t mock_notify_fn(uintptr_t mmio_base, int64_t qidx) {
     uint32_t* regs                      = (uint32_t*)mmio_base;
     regs[VIRTIO_MMIO_QUEUE_NOTIFY / 4U] = (uint32_t)qidx;
@@ -88,6 +116,22 @@ int main(void) {
         CHECK(nomos_hid_pop_char(&hid, &out_chars[i]));
     }
     CHECK(strcmp(out_chars, "(ps\n") == 0);
+
+    /* Verify M11 `nomos_virtio_blk_write_sector` (VIRTIO_BLK_T_OUT) + `read_sector` round-trip */
+    uint8_t  blk_dma[16384] __attribute__((aligned(4096)));
+    uint32_t blk_mmio[64];
+    memset(blk_mmio, 0, sizeof(blk_mmio));
+    blk_mmio[VIRTIO_MMIO_QUEUE_NUM_MAX / 4U] = 16U;
+
+    uint8_t tx_sector[512];
+    uint8_t rx_sector[512];
+    for (size_t i = 0U; i < 512U; ++i) {
+        tx_sector[i] = (uint8_t)((i * 37U + 11U) & 0xFFU);
+    }
+    memset(rx_sector, 0, sizeof(rx_sector));
+    CHECK(nomos_virtio_blk_write_sector((uintptr_t)blk_mmio, 2U, blk_dma, 7ULL, tx_sector, mock_blk_notify_fn));
+    CHECK(nomos_virtio_blk_read_sector((uintptr_t)blk_mmio, 2U, blk_dma, 7ULL, rx_sector, mock_blk_notify_fn));
+    CHECK(memcmp(tx_sector, rx_sector, 512U) == 0);
 
 #if defined(__aarch64__)
     /* Execute AOT-compiled .nir VirtIO probe against simulated MMIO register banks */

@@ -125,8 +125,12 @@ inline static uint32_t vio_mmio_r32(uintptr_t base, uint32_t off) { return *(vol
 
 static bool vio_setup_queue0(
     uintptr_t mmio_base, uint32_t mmio_version, uint32_t qsize, uintptr_t dpa, uintptr_t apa, uintptr_t upa) {
-    vio_mmio_w32(mmio_base, VIRTIO_MMIO_DRIVER_FEATURES, 0U);
+    /* Reset VirtIO device first so `last_avail_idx` resets cleanly across multi-sector I/O */
+    vio_mmio_w32(mmio_base, VIRTIO_MMIO_STATUS, 0U);
+    vio_dsb();
     uint32_t st = VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER;
+    vio_mmio_w32(mmio_base, VIRTIO_MMIO_STATUS, st);
+    vio_mmio_w32(mmio_base, VIRTIO_MMIO_DRIVER_FEATURES, 0U);
     if (mmio_version >= 2U) {
         st |= VIRTIO_STATUS_FEATURES_OK;
         vio_mmio_w32(mmio_base, VIRTIO_MMIO_STATUS, st);
@@ -221,6 +225,74 @@ bool nomos_virtio_blk_read_sector(uintptr_t                mmio_base,
             }
             vio_copy(dst_512b, sector_buf, 512U);
             return true;
+        }
+    }
+    return false;
+}
+
+bool nomos_virtio_blk_write_sector(uintptr_t                mmio_base,
+                                   uint32_t                 mmio_version,
+                                   void*                    dma_arena_16k,
+                                   uint64_t                 sector,
+                                   const void*              src_512b,
+                                   nomos_virtio_notify_fn_t aot_notify_fn) {
+    if (dma_arena_16k == NULL || src_512b == NULL || aot_notify_fn == NULL) {
+        return false;
+    }
+    if (((uintptr_t)dma_arena_16k & 0xFFFUL) != 0UL) {
+        return false;
+    }
+
+    vio_zero(dma_arena_16k, 16384U);
+    uint8_t*               dma        = (uint8_t*)dma_arena_16k;
+    virtq_desc_t*          desc       = (virtq_desc_t*)(void*)(dma + 0x0000U);
+    virtq_avail_t*         avail      = (virtq_avail_t*)(void*)(dma + 0x0080U);
+    volatile virtq_used_t* used       = (volatile virtq_used_t*)(void*)(dma + 0x1000U);
+    virtio_blk_req_hdr_t*  req        = (virtio_blk_req_hdr_t*)(void*)(dma + 0x2000U);
+    uint8_t*               sector_buf = dma + 0x2200U;
+    volatile uint8_t*      req_status = dma + 0x2400U;
+    *req_status                       = 0xFFU;
+    vio_copy(sector_buf, src_512b, 512U);
+
+    if (!vio_setup_queue0(
+            mmio_base, mmio_version, NOMOS_VIRTQ_SIZE, (uintptr_t)desc, (uintptr_t)avail, (uintptr_t)used)) {
+        return false;
+    }
+
+    req->type     = VIRTIO_BLK_T_OUT;
+    req->reserved = 0U;
+    req->sector   = sector;
+
+    desc[0].addr  = (uint64_t)(uintptr_t)req;
+    desc[0].len   = sizeof(virtio_blk_req_hdr_t);
+    desc[0].flags = VIRTQ_DESC_F_NEXT;
+    desc[0].next  = 1U;
+
+    desc[1].addr  = (uint64_t)(uintptr_t)sector_buf;
+    desc[1].len   = 512U;
+    desc[1].flags = VIRTQ_DESC_F_NEXT; /* Device-readable payload! */
+    desc[1].next  = 2U;
+
+    desc[2].addr  = (uint64_t)(uintptr_t)req_status;
+    desc[2].len   = 1U;
+    desc[2].flags = VIRTQ_DESC_F_WRITE;
+    desc[2].next  = 0U;
+
+    avail->ring[0] = 0U;
+    vio_dsb();
+    avail->idx = 1U;
+    vio_dsb();
+
+    (void)aot_notify_fn(mmio_base, 0);
+
+    for (uint32_t spin = 0U; spin < 200000000U; ++spin) {
+        if (used->idx >= 1U) {
+            vio_dsb();
+            uint32_t isr = vio_mmio_r32(mmio_base, VIRTIO_MMIO_INTERRUPT_STATUS);
+            if (isr != 0U) {
+                vio_mmio_w32(mmio_base, VIRTIO_MMIO_INTERRUPT_ACK, isr);
+            }
+            return (*req_status == 0U);
         }
     }
     return false;

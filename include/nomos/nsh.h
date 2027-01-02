@@ -61,6 +61,8 @@ typedef bool (*nomos_nsh_exec_nir_fn_t)(void*               ctx,
                                         uint32_t            i64_argc,
                                         int64_t*            ret_out);
 
+typedef bool (*nomos_nsh_persist_fn_t)(void* ctx, uint32_t* sectors_written_out);
+
 typedef uint32_t nsh_ref_t;
 #define NSH_NIL_REF 0U
 
@@ -90,6 +92,8 @@ typedef struct nomos_nsh {
     nomos_root_cap_t        active_root_cap;
     nomos_nsh_exec_nir_fn_t exec_nir_fn;
     void*                   exec_nir_ctx;
+    nomos_nsh_persist_fn_t  persist_fn;
+    void*                   persist_ctx;
 
     uint32_t      node_count;
     uint32_t      str_used;
@@ -105,6 +109,8 @@ void nomos_nsh_init(nomos_nsh_t*     sh,
                     nomos_root_cap_t active_root_cap);
 
 void nomos_nsh_set_nir_executor(nomos_nsh_t* sh, nomos_nsh_exec_nir_fn_t fn, void* ctx);
+
+void nomos_nsh_set_persister(nomos_nsh_t* sh, nomos_nsh_persist_fn_t fn, void* ctx);
 
 nsh_status_t nomos_nsh_eval_line(nomos_nsh_t* sh, const char* line, nsh_ref_t* result_out);
 

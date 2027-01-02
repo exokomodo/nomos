@@ -9,7 +9,7 @@ See [Proposal 0004](../workspace/planning/proposals/0004-nomos.md) and
 [Design 0004](../workspace/planning/designs/0004-nomos.md) in `exokomodo/workspace` for the full
 6-layer system specification.
 
-## Implemented Architecture (`M0` – `M9`)
+## Implemented Architecture (`M0` – `M10`)
 
 - **`M0` — `DRON v2` ("Arena-DRON") & `NIR` Bytecode Verifier — `include/nomos/ndron.h`, `include/nomos/nir.h`:**
   - Zero-allocation, freestanding-clean C23 16 KB binary arena codec with O(1) interned symbols,
@@ -68,6 +68,16 @@ See [Proposal 0004](../workspace/planning/proposals/0004-nomos.md) and
   - `DRON v2` `^Package` `.nir` bytecode bundles sealed into `stored` (`BLAKE3-256`) and live
     `compile-c`, `compile-scm`, and `run-el0` commands in `nsh` executing compiled packages inside
     `ASID=2` `EL0` hardware sandboxes with 16 KB manual-memory Arena guard-page fault containment.
+- **`M10` — Anti-Aliased TrueType/Vector Typography, Draggable Z-Order Windows & `Bred` Live IDE — `include/nomos/vecfont.h`, `include/nomos/bred.h`, `src/nomos/ui.c`:**
+  - Zero-float (`16.16` fixed-point) freestanding `SFNT` TrueType (`.ttf`) quadratic Bézier
+    analytical signed-area winding rasterizer (`nomos_ttf_from_dron`, `nomos_ttf_rasterize_glyph`)
+    paired with an analytical subpixel-beveled Retina vector glyph atlas and Porter-Duff RGBA8888
+    alpha blending.
+  - Overlapping `z_order` desktop window stacking, occlusion-aware pointer hit-testing, click-to-focus,
+    and 60 Hz titlebar window dragging in `compositor`.
+  - Native freestanding `Bred` code editor publishing zero-parse `DRON v2` `^TextBuffer` arenas
+    with 64-step delta Undo/Redo, smart C23/Scheme indentation, syntax highlighting, and one-click
+    compilation & execution in hardware `EL0` (`ASID=2`).
 
 ## Quickstart
 

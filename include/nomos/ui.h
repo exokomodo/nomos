@@ -3,6 +3,7 @@
 
 #include <nomos/ipc.h>
 #include <nomos/ndron.h>
+#include <nomos/vecfont.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -97,12 +98,21 @@ typedef struct nomos_comp_window {
     uint32_t    gen;
     nomos_cap_t slot_read_cap;
     nomos_cap_t intent_send_ep;
+    bool        has_pos;
+    int32_t     pos_x;
+    int32_t     pos_y;
 } nomos_comp_window_t;
 
 typedef struct nomos_compositor {
     nomos_kernel_t*     kernel;
     uint32_t            comp_pid;
     uint32_t            focused_slot;
+    uint32_t            z_count;
+    uint32_t            z_order[NOMOS_UI_MAX_WINDOWS]; /* Bottom-to-top stacking order */
+    uint32_t            dragging_slot;
+    int32_t             drag_grab_dx;
+    int32_t             drag_grab_dy;
+    int32_t             desktop_scale;
     nomos_comp_window_t windows[NOMOS_UI_MAX_WINDOWS];
 } nomos_compositor_t;
 
@@ -151,6 +161,13 @@ void nomos_ui_label(nomos_ui_client_t* ui, const char* id_kw, const char* text, 
 
 void nomos_ui_text_editor(nomos_ui_client_t* ui, const char* id_kw, uint32_t buffer_cap_slot_idx, int64_t cursor_line);
 
+bool nomos_ui_text_editor_ex(nomos_ui_client_t* ui,
+                             const char*        id_kw,
+                             uint32_t           buffer_cap_slot_idx,
+                             int32_t            height_px,
+                             uint32_t*          clicked_line_out,
+                             uint32_t*          clicked_col_out);
+
 nomos_status_t nomos_ui_canvas_spirv(nomos_ui_client_t* ui,
                                      const char*        id_kw,
                                      int32_t            w,
@@ -161,8 +178,18 @@ nomos_status_t nomos_ui_canvas_spirv(nomos_ui_client_t* ui,
 
 nomos_status_t nomos_ui_end(nomos_ui_client_t* ui, uint64_t* published_gen_out);
 
-/* OS Compositor, Pointer Hit-Testing, & Day-1 AI Agent / Accessibility Bus (`UiInspect` & `UiAct`) */
+/* OS Compositor, Draggable Z-Order Stack, Pointer Hit-Testing, & Day-1 AI Agent Bus */
 void nomos_compositor_init(nomos_compositor_t* comp, nomos_kernel_t* k, uint32_t comp_pid);
+
+void nomos_compositor_set_scale(nomos_compositor_t* comp, int32_t scale);
+
+bool nomos_compositor_bring_to_front(nomos_compositor_t* comp, uint32_t win_slot);
+
+uint32_t nomos_compositor_top_window(const nomos_compositor_t* comp);
+
+bool nomos_compositor_window_pos(const nomos_compositor_t* comp, uint32_t win_slot, int32_t* x_out, int32_t* y_out);
+
+bool nomos_compositor_set_window_pos(nomos_compositor_t* comp, uint32_t win_slot, int32_t x, int32_t y);
 
 nomos_status_t nomos_compositor_register_window(nomos_compositor_t* comp,
                                                 uint32_t            owner_pid,

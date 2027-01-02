@@ -18,10 +18,10 @@ extern "C" {
  * Compiles identically into host ASan/UBSan test suites and bare-metal aarch64 EL1.
  */
 
-#define NOMOS_MAX_PROCS 16U
+#define NOMOS_MAX_PROCS 32U
 #define NOMOS_CSPACE_SLOTS 64U
-#define NOMOS_MAX_ARENAS 32U
-#define NOMOS_MAX_CHANNELS 16U
+#define NOMOS_MAX_ARENAS 64U
+#define NOMOS_MAX_CHANNELS 32U
 #define NOMOS_CHAN_RING_CAP 8U
 #define NOMOS_MSG_MAX_CAPS 4U
 #define NOMOS_MAX_SLOTS 8U
@@ -103,7 +103,8 @@ typedef struct nomos_chan_queue {
 } nomos_chan_queue_t;
 
 typedef struct nomos_channel {
-    bool active;
+    bool     active;
+    uint32_t ep_ref_count;
     /* dir[0]: ep 0 sends -> ep 1 receives; dir[1]: ep 1 sends -> ep 0 receives */
     nomos_chan_queue_t dir[2];
 } nomos_channel_t;

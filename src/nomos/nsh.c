@@ -974,10 +974,81 @@ static nsh_ref_t append_one(nomos_nsh_t* sh, nsh_ref_t list, nsh_ref_t tail_elem
     return reverse_list(sh, rev);
 }
 
+typedef struct nsh_gc_ctx {
+    uint32_t   node_count;
+    uint32_t   str_used;
+    nsh_node_t nodes[256];
+    char       strs[4096];
+} nsh_gc_ctx_t;
+
+static nsh_ref_t gc_copy_ref(const nomos_nsh_t* sh, nsh_gc_ctx_t* gc, nsh_ref_t r) {
+    if (r == NSH_NIL_REF || r >= sh->node_count || gc->node_count >= 256U) {
+        return NSH_NIL_REF;
+    }
+    const nsh_node_t* src = &sh->nodes[r];
+    if (src->kind == (uint8_t)NSH_VAL_NIL) {
+        return NSH_NIL_REF;
+    }
+    nsh_ref_t  dst_idx = gc->node_count++;
+    nsh_node_t nd      = *src;
+    if (nd.str_len > 0U && gc->str_used + nd.str_len + 1U <= sizeof(gc->strs)) {
+        uint32_t off = gc->str_used;
+        sh_copy(gc->strs + off, sh->str_pool + nd.str_off, nd.str_len);
+        gc->strs[off + nd.str_len] = '\0';
+        gc->str_used += (uint32_t)nd.str_len + 1U;
+        nd.str_off = off;
+    }
+    if (nd.kind == (uint8_t)NSH_VAL_CLOSURE) {
+        for (uint8_t p = 0U; p < nd.param_count; ++p) {
+            uint16_t plen = nd.param_lens[p];
+            if (gc->str_used + plen + 1U <= sizeof(gc->strs)) {
+                uint16_t poff = (uint16_t)gc->str_used;
+                sh_copy(gc->strs + poff, sh->str_pool + nd.param_syms[p], plen);
+                gc->strs[poff + plen] = '\0';
+                gc->str_used += (uint32_t)plen + 1U;
+                nd.param_syms[p] = poff;
+            }
+        }
+        nd.car = gc_copy_ref(sh, gc, nd.car);
+    } else if (nd.kind == (uint8_t)NSH_VAL_CONS) {
+        nd.car = gc_copy_ref(sh, gc, nd.car);
+        nd.cdr = gc_copy_ref(sh, gc, nd.cdr);
+    } else if (nd.kind == (uint8_t)NSH_VAL_MAP || nd.kind == (uint8_t)NSH_VAL_TAGGED) {
+        nd.car = gc_copy_ref(sh, gc, nd.car);
+    }
+    gc->nodes[dst_idx] = nd;
+    return dst_idx;
+}
+
+static void nsh_compact_if_needed(nomos_nsh_t* sh) {
+    if (sh->node_count < (NSH_MAX_NODES - 384U) && sh->str_used < (NSH_STR_POOL_BYTES - 3072U)) {
+        return;
+    }
+    nsh_gc_ctx_t gc;
+    sh_zero(&gc, sizeof(gc));
+    gc.node_count    = 1U;
+    gc.nodes[0].kind = (uint8_t)NSH_VAL_NIL;
+
+    nsh_ref_t new_vals[NSH_MAX_ENV_VARS];
+    for (uint32_t i = 0U; i < NSH_MAX_ENV_VARS; ++i) {
+        new_vals[i] = sh->globals[i].used ? gc_copy_ref(sh, &gc, sh->globals[i].val) : NSH_NIL_REF;
+    }
+    sh_copy(sh->nodes, gc.nodes, gc.node_count * sizeof(nsh_node_t));
+    sh_copy(sh->str_pool, gc.strs, gc.str_used);
+    sh->node_count = gc.node_count;
+    sh->str_used   = gc.str_used;
+    for (uint32_t i = 0U; i < NSH_MAX_ENV_VARS; ++i) {
+        if (sh->globals[i].used) {
+            sh->globals[i].val = new_vals[i];
+        }
+    }
+}
+
 nsh_status_t nomos_nsh_eval_line(nomos_nsh_t* sh, const char* line, nsh_ref_t* result_out) {
     if (sh == NULL || line == NULL || result_out == NULL) {
         return NSH_ERR_SYNTAX;
     }
+    nsh_compact_if_needed(sh);
     nsh_lexer_t lx = {.src = line, .len = sh_strlen(line), .pos = 0U, .sh = sh};
 
     bool      has_pipe_val = false;

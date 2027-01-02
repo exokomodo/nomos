@@ -12,17 +12,24 @@ extern "C" {
 #endif
 
 /**
- * Milestone M5 — OS Compositor, Immediate-Mode `^UiFrame` Semantic UI,
- * SPIR-V `^Canvas` Escape Hatch, & Day-1 `UiInspect` / `UiAct` AI Agent Bus.
+ * Milestones M5 & M7 — OS Compositor, Crisp 8x16 Font Rasterizer, Immediate-Mode `^UiFrame`
+ * Semantic UI, SPIR-V `^Canvas` Escape Hatch, Interactive Mouse Hit-Testing, & Day-1
+ * `UiInspect` / `UiAct` AI Agent Bus.
  *
- * Applications author UI with immediate-mode calls (`nomos_ui_button`, `nomos_ui_slider`,
- * `nomos_ui_text_buffer`, `nomos_ui_canvas`), emitting a zero-parse `^UiFrame` DRON v2
- * widget tree over a triple-buffered `PublishSlot` to `compositor`.
+ * Applications author UI with immediate-mode calls (`nomos_ui_button`, `nomos_ui_button_row`,
+ * `nomos_ui_slider`, `nomos_ui_label`, `nomos_ui_text_editor`, `nomos_ui_canvas_spirv`),
+ * emitting a zero-parse `^UiFrame` DRON v2 widget tree over a triple-buffered `PublishSlot`
+ * to `compositor`. Both user pointer input and AI Agents route `^UiIntent` messages through
+ * the exact same capability-gated semantic event channel.
  */
 
 #define NOMOS_SPIRV_MAGIC 0x07230203U
-#define NOMOS_UI_MAX_WIDGETS 24U
+#define NOMOS_UI_MAX_WIDGETS 32U
 #define NOMOS_UI_MAX_WINDOWS 8U
+#define NOMOS_UI_MAX_INTENTS 16U
+
+#define NOMOS_FONT_W 8
+#define NOMOS_FONT_H 16
 
 typedef enum nomos_theme_id {
     NOMOS_THEME_MIDNIGHT      = 0,
@@ -43,7 +50,8 @@ typedef struct nomos_ui_theme {
 typedef struct nomos_ui_widget_spec {
     const char* role;
     const char* id_kw;
-    const char* label;
+    char        id_buf[24];
+    char        label_buf[80];
     int64_t     val;
     int64_t     min_val;
     int64_t     max_val;
@@ -77,7 +85,7 @@ typedef struct nomos_ui_client {
     uint32_t                  widget_count;
     nomos_ui_widget_spec_t    widgets[NOMOS_UI_MAX_WIDGETS];
     uint32_t                  intent_count;
-    nomos_ui_pending_intent_t intents[8];
+    nomos_ui_pending_intent_t intents[NOMOS_UI_MAX_INTENTS];
 } nomos_ui_client_t;
 
 typedef uint64_t nomos_ui_cap_t;
@@ -93,6 +101,7 @@ typedef struct nomos_comp_window {
 typedef struct nomos_compositor {
     nomos_kernel_t*     kernel;
     uint32_t            comp_pid;
+    uint32_t            focused_slot;
     nomos_comp_window_t windows[NOMOS_UI_MAX_WINDOWS];
 } nomos_compositor_t;
 
@@ -100,6 +109,20 @@ typedef struct nomos_compositor {
 bool nomos_spirv_verify(const uint32_t* words, size_t word_count);
 
 nomos_ui_theme_t nomos_ui_get_theme(nomos_theme_id_t preset);
+
+/* Crisp 8x16 monospace bitmap glyph & pointer cursor primitives */
+void nomos_fb_draw_char(uint32_t* fb, uint32_t fb_w, uint32_t fb_h, int32_t x, int32_t y, char c, uint32_t fg_rgba);
+
+void nomos_fb_draw_text(uint32_t*   fb,
+                        uint32_t    fb_w,
+                        uint32_t    fb_h,
+                        int32_t     x,
+                        int32_t     y,
+                        int32_t     max_w,
+                        const char* text,
+                        uint32_t    fg_rgba);
+
+void nomos_fb_draw_cursor(uint32_t* fb, uint32_t fb_w, uint32_t fb_h, int32_t cx, int32_t cy, bool pressed);
 
 /* Immediate-mode client API */
 void nomos_ui_client_init(nomos_ui_client_t* ui,
@@ -112,8 +135,16 @@ void nomos_ui_begin(nomos_ui_client_t* ui, const char* window_title, int32_t x, 
 
 bool nomos_ui_button(nomos_ui_client_t* ui, const char* id_kw, const char* label);
 
+bool nomos_ui_button_row(nomos_ui_client_t* ui,
+                         uint32_t           count,
+                         const char* const* id_kws,
+                         const char* const* labels,
+                         int32_t*           clicked_idx_out);
+
 bool nomos_ui_slider(
     nomos_ui_client_t* ui, const char* id_kw, const char* label, int64_t* val_inout, int64_t min_val, int64_t max_val);
+
+void nomos_ui_label(nomos_ui_client_t* ui, const char* id_kw, const char* text, uint32_t fg_rgba);
 
 void nomos_ui_text_editor(nomos_ui_client_t* ui, const char* id_kw, uint32_t buffer_cap_slot_idx, int64_t cursor_line);
 
@@ -127,7 +158,7 @@ nomos_status_t nomos_ui_canvas_spirv(nomos_ui_client_t* ui,
 
 nomos_status_t nomos_ui_end(nomos_ui_client_t* ui, uint64_t* published_gen_out);
 
-/* OS Compositor & Day-1 AI Agent / Accessibility Bus (`UiInspect` & `UiAct`) */
+/* OS Compositor, Pointer Hit-Testing, & Day-1 AI Agent / Accessibility Bus (`UiInspect` & `UiAct`) */
 void nomos_compositor_init(nomos_compositor_t* comp, nomos_kernel_t* k, uint32_t comp_pid);
 
 nomos_status_t nomos_compositor_register_window(nomos_compositor_t* comp,
@@ -151,12 +182,29 @@ nomos_status_t nomos_compositor_act(nomos_compositor_t* comp,
                                     nomos_ui_cap_t      act_cap,
                                     nomos_cap_t         intent_dron_arena_cap);
 
+/* Routes physical mouse/tablet clicks & drags into semantic `^UiIntent` messages */
+nomos_status_t nomos_compositor_pointer_event(
+    nomos_compositor_t* comp, int32_t mx, int32_t my, bool left_down, bool left_just_pressed, bool* handled_out);
+
 nomos_status_t nomos_compositor_render_rgba(const nomos_compositor_t* comp,
                                             nomos_theme_id_t          theme_id,
                                             uint32_t*                 fb_rgba,
                                             uint32_t                  fb_w,
                                             uint32_t                  fb_h,
                                             uint32_t*                 widgets_drawn_out);
+
+nomos_status_t nomos_compositor_render_desktop(const nomos_compositor_t* comp,
+                                               nomos_theme_id_t          theme_id,
+                                               const char*               status_left,
+                                               const char*               status_right,
+                                               int32_t                   cursor_x,
+                                               int32_t                   cursor_y,
+                                               bool                      cursor_down,
+                                               uint32_t                  anim_tick,
+                                               uint32_t*                 fb_rgba,
+                                               uint32_t                  fb_w,
+                                               uint32_t                  fb_h,
+                                               uint32_t*                 widgets_drawn_out);
 
 #ifdef __cplusplus
 }

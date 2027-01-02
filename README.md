@@ -9,7 +9,7 @@ See [Proposal 0004](../workspace/planning/proposals/0004-nomos.md) and
 [Design 0004](../workspace/planning/designs/0004-nomos.md) in `exokomodo/workspace` for the full
 6-layer system specification.
 
-## Implemented Architecture (`M0` – `M6`)
+## Implemented Architecture (`M0` – `M7`)
 
 - **`M0` — `DRON v2` ("Arena-DRON") & `NIR` Bytecode Verifier — `include/nomos/ndron.h`, `include/nomos/nir.h`:**
   - Zero-allocation, freestanding-clean C23 16 KB binary arena codec with O(1) interned symbols,
@@ -46,6 +46,12 @@ See [Proposal 0004](../workspace/planning/proposals/0004-nomos.md) and
     masks (`TCP` / `TLS13` / `HTTPS`), and DNS domain suffixes.
   - Pure-C23 System V AMD64 `NIR -> x86_64` `W^X` AOT backend executing identical `.nir` app and
     VirtIO driver packages natively on both `aarch64` and `x86_64` CPUs.
+- **`M7` — Interactive `800x600` 60 Hz Graphical Desktop Session — `include/nomos/ui.h`, `include/nomos/virtio_nir.h`, `kernel/kmain.c`:**
+  - Embedded `8x16` ASCII glyph rasterizer, desktop menu bar, software arrow cursor, multi-window
+    chrome, and pointer hit-testing routing mouse clicks & slider drags into `^UiIntent` arenas.
+  - Non-blocking `virtio-input` (`VIRTIO_DEV_INPUT = 18`) `eventq` keyboard + absolute tablet +
+    relative mouse driver, unified US-QWERTY `evdev` HID translator, PL011 UART serial console,
+    and stateful 60 FPS `virtio-gpu` scanout presenter (`make run`).
 
 ## Quickstart
 
@@ -55,7 +61,10 @@ make check
 make test
 make test CONFIG=release
 
-# Boot full M0-M6 bare-metal aarch64 OS stack + VirtIO-Blk/GPU in QEMU
+# Boot live interactive 800x600 Nomos Graphical Desktop window (macOS HVF + Cocoa / Linux GTK)
+make run
+
+# Boot headless M0-M7 bare-metal aarch64 OS self-test + VirtIO-Blk/GPU in QEMU
 make qemu-test
 
 # Boot via EDK2 UEFI firmware (BOOTAA64.EFI)

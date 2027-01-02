@@ -229,7 +229,25 @@ nomos_status_t nomos_sys_cap_derive(
     if ((reduced_rights_mask & ~cur) != 0U) {
         return NOMOS_ERR_CAP_RIGHTS;
     }
-    return cspace_install(proc, e->obj_kind, e->obj_id, e->side, reduced_rights_mask, derived_out);
+    st = cspace_install(proc, e->obj_kind, e->obj_id, e->side, reduced_rights_mask, derived_out);
+    if (st == NOMOS_OK) {
+        if (e->obj_kind == (uint8_t)NOMOS_KOBJ_ARENA) {
+            k->arenas[e->obj_id].ref_count++;
+        } else if (e->obj_kind == (uint8_t)NOMOS_KOBJ_CHAN_EP) {
+            k->channels[e->obj_id].ep_ref_count++;
+        }
+    }
+    return st;
+}
+
+static void drop_arena_ref(nomos_kernel_t* k, uint32_t aid) {
+    if (aid < NOMOS_MAX_ARENAS && k->arenas[aid].ref_count > 0U) {
+        k->arenas[aid].ref_count--;
+        if (k->arenas[aid].ref_count == 0U && k->arenas[aid].state != (uint8_t)NOMOS_ARENA_SLOT_OWNED) {
+            k->arenas[aid].state     = (uint8_t)NOMOS_ARENA_FREE;
+            k->arenas[aid].owner_pid = 0U;
+        }
+    }
 }
 
 nomos_status_t nomos_sys_cap_drop(nomos_kernel_t* k, uint32_t pid, nomos_cap_t cap) {
@@ -243,12 +261,20 @@ nomos_status_t nomos_sys_cap_drop(nomos_kernel_t* k, uint32_t pid, nomos_cap_t c
         return st;
     }
     if (e->obj_kind == (uint8_t)NOMOS_KOBJ_ARENA) {
-        uint32_t aid = e->obj_id;
-        if (k->arenas[aid].ref_count > 0U) {
-            k->arenas[aid].ref_count--;
-            if (k->arenas[aid].ref_count == 0U && k->arenas[aid].state != (uint8_t)NOMOS_ARENA_SLOT_OWNED) {
-                k->arenas[aid].state     = (uint8_t)NOMOS_ARENA_FREE;
-                k->arenas[aid].owner_pid = 0U;
+        drop_arena_ref(k, e->obj_id);
+    } else if (e->obj_kind == (uint8_t)NOMOS_KOBJ_CHAN_EP) {
+        uint32_t cid = e->obj_id;
+        if (cid < NOMOS_MAX_CHANNELS && k->channels[cid].ep_ref_count > 0U) {
+            k->channels[cid].ep_ref_count--;
+            if (k->channels[cid].ep_ref_count == 0U) {
+                for (uint32_t d = 0U; d < 2U; ++d) {
+                    nomos_chan_queue_t* q = &k->channels[cid].dir[d];
+                    for (uint32_t m = 0U; m < q->count; ++m) {
+                        uint32_t idx = (q->head + m) % NOMOS_CHAN_RING_CAP;
+                        drop_arena_ref(k, q->items[idx].arena_id);
+                    }
+                }
+                k->channels[cid].active = false;
             }
         }
     }
@@ -348,6 +374,7 @@ nomos_status_t nomos_sys_chan_create(
     }
     k_zero(&k->channels[cid], sizeof(k->channels[cid]));
     k->channels[cid].active              = true;
+    k->channels[cid].ep_ref_count        = 2U;
     k->channels[cid].dir[0].credit_limit = credit_limit;
     k->channels[cid].dir[1].credit_limit = credit_limit;
 
@@ -443,6 +470,8 @@ nomos_status_t nomos_sys_chan_send(nomos_kernel_t*    k,
         item->transferred_caps[i].rights &= nomos_cap_rights(attached_caps[i]);
         if (att_entries[i]->obj_kind == (uint8_t)NOMOS_KOBJ_ARENA) {
             k->arenas[att_entries[i]->obj_id].ref_count++;
+        } else if (att_entries[i]->obj_kind == (uint8_t)NOMOS_KOBJ_CHAN_EP) {
+            k->channels[att_entries[i]->obj_id].ep_ref_count++;
         }
     }
 

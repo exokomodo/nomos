@@ -85,6 +85,22 @@ kernel: ## Cross-compile freestanding aarch64 microkernel Image and UEFI BOOTAA6
 	python3 kernel/pack_image.py build/kernel.o build/nomos-arm64.img build/BOOTAA64.EFI build/disk.img
 	cp build/BOOTAA64.EFI build/esp/EFI/BOOT/BOOTAA64.EFI
 
+ifeq ($(UNAME_S),Darwin)
+QEMU_DISPLAY_ARGS ?= -accel hvf -cpu host -display cocoa
+else
+QEMU_DISPLAY_ARGS ?= -cpu cortex-a72 -display gtk
+endif
+
+.PHONY: run
+run: kernel ## Boot live interactive 800x600 Nomos Graphical Desktop window in QEMU
+	$(QEMU_AARCH64) -M virt $(QEMU_DISPLAY_ARGS) -m 256M -serial stdio -no-reboot \
+		-drive file=build/disk.img,if=none,format=raw,readonly=on,id=hd0 \
+		-device virtio-blk-device,drive=hd0 \
+		-device virtio-gpu-device \
+		-device virtio-keyboard-device \
+		-device virtio-tablet-device \
+		-kernel build/nomos-arm64.img
+
 .PHONY: qemu-test
 qemu-test: kernel ## Boot freestanding aarch64 microkernel + VirtIO devices in QEMU
 	$(QEMU_AARCH64) -M virt -cpu cortex-a72 -m 256M -display none -serial stdio -monitor none -no-reboot \

@@ -1907,8 +1907,9 @@ static nomos_status_t render_windows_internal(const nomos_compositor_t* comp,
             if (n >= 3U) {
                 int32_t top_h   = ((area_h - gap) * comp->split_y_permille) / 1000;
                 int32_t split_y = top_y + top_h;
-                bool    hov_h   = (hover_x >= pad && hover_x < split_x && hover_y >= split_y - 3 * s &&
-                                   hover_y <= split_y + gap + 3 * s);
+                bool    hov_hx  = (hover_x >= pad && hover_x < split_x);
+                bool    hov_hy  = (hover_y >= split_y - 3 * s && hover_y <= split_y + gap + 3 * s);
+                bool    hov_h   = hov_hx && hov_hy;
                 fill_rect(fb_rgba,
                           fb_w,
                           fb_h,

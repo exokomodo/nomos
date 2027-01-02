@@ -25,13 +25,17 @@
 #define ARM64_PTE_UXN (1ULL << 54)
 #define ARM64_PTE_XN (ARM64_PTE_PXN | ARM64_PTE_UXN)
 
-/* Per-process ASID-tagged EL0 User Virtual Address Space */
+#define NOMOS_EL0_MAX_L3_TABLES 6U
+
+/* Per-process ASID-tagged EL0 User Virtual Address Space (supports multi-L2 Arena mapping) */
 typedef struct nomos_el0_vas {
     uint16_t asid;
     uint32_t owner_pid;
+    uint8_t  l3_count;
+    uint16_t l3_l2_indices[NOMOS_EL0_MAX_L3_TABLES];
     uint64_t l1[512] __attribute__((aligned(4096)));
     uint64_t l2_ram[512] __attribute__((aligned(4096)));
-    uint64_t l3_arenas[512] __attribute__((aligned(4096)));
+    uint64_t l3_tables[NOMOS_EL0_MAX_L3_TABLES][512] __attribute__((aligned(4096)));
 } nomos_el0_vas_t;
 
 void dcache_clean_inval_range(const void* start, size_t len);

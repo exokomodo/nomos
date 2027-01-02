@@ -1,5 +1,6 @@
 #include "trap_gic_arm64.h"
 
+#include "kernel_state.h"
 #include "kthread.h"
 #include "uart_pl011.h"
 
@@ -18,6 +19,7 @@ volatile bool             g_gic_irq_unmasked     = false;
 volatile bool             g_preempt_enabled      = false;
 static volatile uint64_t  g_timer_quantum_ticks  = 0ULL;
 static volatile bool      g_el0_running          = false;
+static nomos_el0_vas_t*   g_el0_active_vas       = NULL;
 static uint64_t           g_el0_saved_kstack_sp  = 0ULL;
 static nomos_el0_result_t g_el0_last_result;
 
@@ -199,6 +201,86 @@ __asm__(
     "    add sp, sp, #192\n"
     "    eret\n");
 
+static uint64_t dispatch_el0_cap_syscall(nomos_el0_vas_t* vas, uint64_t sysno, uint64_t a0, uint64_t a1, uint64_t a2) {
+    /* Break-Before-Make safe: run page-table updates while supervisor ASID 0 owns TTBR0_EL1 */
+    nomos_arch_restore_kernel_ttbr0();
+    uint32_t pid = vas->owner_pid;
+    uint64_t ret = UINT64_MAX;
+
+    switch (sysno) {
+    case NOMOS_SYS_ARENA_CREATE: {
+        nomos_cap_t cap = NOMOS_CAP_INVALID;
+        void*       pa  = NULL;
+        if (nomos_sys_arena_create(&g_kernel, pid, &cap, &pa) == NOMOS_OK) {
+            ret = cap;
+        } else {
+            ret = NOMOS_CAP_INVALID;
+        }
+        break;
+    }
+    case NOMOS_SYS_ARENA_MAP: {
+        nomos_cap_t cap      = (nomos_cap_t)a0;
+        bool        writable = (a1 != 0ULL);
+        void*       pa       = NULL;
+        if (nomos_sys_arena_map(&g_kernel, pid, cap, writable, &pa) == NOMOS_OK &&
+            nomos_el0_vas_map_16k_arena(vas, (uintptr_t)pa, true, true, writable, false)) {
+            ret = (uint64_t)(uintptr_t)pa;
+        } else {
+            ret = 0ULL;
+        }
+        break;
+    }
+    case NOMOS_SYS_ARENA_SEAL: {
+        nomos_cap_t cap = (nomos_cap_t)a0;
+        void*       pa  = NULL;
+        (void)nomos_sys_arena_map(&g_kernel, pid, cap, false, &pa);
+        if (nomos_sys_arena_seal(&g_kernel, pid, &cap) == NOMOS_OK) {
+            if (pa != NULL) {
+                (void)nomos_el0_vas_map_16k_arena(vas, (uintptr_t)pa, true, true, false, false);
+            }
+            ret = cap;
+        } else {
+            ret = NOMOS_CAP_INVALID;
+        }
+        break;
+    }
+    case NOMOS_SYS_CHAN_SEND: {
+        nomos_cap_t       ep   = (nomos_cap_t)a0;
+        nomos_cap_t       acap = (nomos_cap_t)a1;
+        nomos_xfer_mode_t mode = (nomos_xfer_mode_t)a2;
+        void*             pa   = NULL;
+        (void)nomos_sys_arena_map(&g_kernel, pid, acap, false, &pa);
+        nomos_status_t st = nomos_sys_chan_send(&g_kernel, pid, ep, acap, mode, NULL, 0U);
+        if (st == NOMOS_OK && pa != NULL) {
+            if (mode == NOMOS_XFER_MOVE) {
+                /* Atomically unmap all 4 L3 PTEs from sender's ASID + TLB shootdown! */
+                (void)nomos_el0_vas_map_16k_arena(vas, (uintptr_t)pa, false, false, false, false);
+            } else if (mode == NOMOS_XFER_SHARE) {
+                (void)nomos_el0_vas_map_16k_arena(vas, (uintptr_t)pa, true, true, false, false);
+            }
+        }
+        ret = (uint64_t)(int64_t)st;
+        break;
+    }
+    case NOMOS_SYS_CHAN_RECV: {
+        nomos_cap_t     ep = (nomos_cap_t)a0;
+        nomos_ipc_msg_t msg;
+        if (nomos_sys_chan_recv(&g_kernel, pid, ep, &msg) == NOMOS_OK) {
+            ret = msg.arena_cap;
+        } else {
+            ret = NOMOS_CAP_INVALID;
+        }
+        break;
+    }
+    default:
+        break;
+    }
+
+    uint64_t user_ttbr0 = (((uint64_t)vas->asid) << 48U) | (uint64_t)(uintptr_t)vas->l1;
+    __asm__ volatile("msr ttbr0_el1, %0; isb" : : "r"(user_ttbr0) : "memory");
+    return ret;
+}
+
 uint64_t nomos_trap_handler_c(nomos_trap_frame_t* frame, uint64_t esr, uint64_t elr, uint64_t far) {
     uint64_t ec       = (esr >> 26U) & 0x3FULL;
     bool     from_el0 = ((frame->spsr & 0xFULL) == 0ULL);
@@ -218,9 +300,14 @@ uint64_t nomos_trap_handler_c(nomos_trap_frame_t* frame, uint64_t esr, uint64_t 
                 .fault_elr  = elr,
                 .fault_far  = 0ULL,
             };
-            g_el0_running = false;
+            g_el0_running    = false;
+            g_el0_active_vas = NULL;
             nomos_arch_restore_kernel_ttbr0();
             nomos_arch_leave_el0_asm(g_el0_saved_kstack_sp);
+        }
+        if (from_el0 && g_el0_active_vas != NULL && sysno >= NOMOS_SYS_ARENA_CREATE && sysno <= NOMOS_SYS_CHAN_RECV) {
+            frame->x[0] = dispatch_el0_cap_syscall(g_el0_active_vas, sysno, frame->x[0], frame->x[1], frame->x[2]);
+            return elr;
         }
         switch (sysno) {
         case NOMOS_SVC_GET_TIMER_TICKS:
@@ -252,7 +339,8 @@ uint64_t nomos_trap_handler_c(nomos_trap_frame_t* frame, uint64_t esr, uint64_t 
             .fault_elr  = elr,
             .fault_far  = far,
         };
-        g_el0_running = false;
+        g_el0_running    = false;
+        g_el0_active_vas = NULL;
         nomos_arch_restore_kernel_ttbr0();
         nomos_arch_leave_el0_asm(g_el0_saved_kstack_sp);
     }
@@ -361,15 +449,17 @@ void nomos_arch_init_gic_timer(uint64_t timer_hz, uint32_t tick_hz) {
 }
 
 nomos_el0_result_t nomos_arch_exec_el0(
-    const nomos_el0_vas_t* vas, uintptr_t code_entry_va, uintptr_t stack_arena_16k, uint64_t arg0, uint64_t arg1) {
+    nomos_el0_vas_t* vas, uintptr_t code_entry_va, uintptr_t stack_arena_16k, uint64_t arg0, uint64_t arg1) {
     uint64_t user_ttbr0 = (((uint64_t)vas->asid) << 48U) | (uint64_t)(uintptr_t)vas->l1;
     uint64_t exit_stub  = (uint64_t)((code_entry_va & ~0x3FFFUL) + 0x3FF0UL);
     uint64_t user_sp    = (uint64_t)(stack_arena_16k + 16384UL);
     uint64_t spsr_el0   = g_gic_irq_unmasked ? 0x0ULL : 0x80ULL;
 
-    g_el0_running = true;
+    g_el0_active_vas = vas;
+    g_el0_running    = true;
     nomos_arch_enter_el0_asm(
         user_ttbr0, (uint64_t)code_entry_va, exit_stub, user_sp, arg0, arg1, spsr_el0, &g_el0_saved_kstack_sp);
+    g_el0_active_vas = NULL;
     if (g_gic_irq_unmasked) {
         __asm__ volatile("msr daifclr, #2; isb" : : : "memory");
     }

@@ -7,6 +7,21 @@
 #ifdef __APPLE__
 #include <libkern/OSCacheControl.h>
 #endif
+
+static nomos_aot_syscall_fn_t g_host_syscall_fn  = NULL;
+static void*                  g_host_syscall_ctx = NULL;
+
+void nomos_aot_set_host_syscall_handler(nomos_aot_syscall_fn_t fn, void* ctx) {
+    g_host_syscall_fn  = fn;
+    g_host_syscall_ctx = ctx;
+}
+
+uint64_t nomos_aot_dispatch_host_syscall(uint64_t sysno, uint64_t arg0, uint64_t arg1, uint64_t arg2) {
+    if (g_host_syscall_fn == NULL) {
+        return UINT64_MAX;
+    }
+    return g_host_syscall_fn(g_host_syscall_ctx, sysno, arg0, arg1, arg2);
+}
 #endif /* !NOMOS_FREESTANDING */
 
 /*
@@ -121,8 +136,56 @@ static void emit_epilogue_and_ret(arm64_emit_t* e, uint32_t ssa_bytes) {
     emit32(e, 0xD65F03C0U); /* RET */
 }
 
-nomos_aot_status_t
-nomos_aot_compile_arm64(const nir_module_t* m, uint8_t* code_buf, size_t code_capacity, size_t* code_bytes_out) {
+static void
+emit_arm64_syscall(arm64_emit_t* e, bool emit_el0_svc, uint64_t sysno, uint8_t argc, const nir_inst_t* in) {
+    if (emit_el0_svc) {
+        if (argc >= 1U) {
+            emit_load_ssa(e, 0U, in->src0);
+        }
+        if (argc >= 2U) {
+            emit_load_ssa(e, 1U, in->src1);
+        }
+        if (argc >= 3U) {
+            emit_load_ssa(e, 2U, in->src2);
+        }
+        emit_mov_imm64(e, 8U, sysno);
+        emit32(e, 0xD4000001U); /* svc #0 */
+        emit_store_ssa(e, in->dst, 0U);
+        return;
+    }
+#ifndef NOMOS_FREESTANDING
+    emit_mov_imm64(e, 0U, sysno);
+    if (argc >= 1U) {
+        emit_load_ssa(e, 1U, in->src0);
+    } else {
+        emit_mov_imm64(e, 1U, 0ULL);
+    }
+    if (argc >= 2U) {
+        emit_load_ssa(e, 2U, in->src1);
+    } else {
+        emit_mov_imm64(e, 2U, 0ULL);
+    }
+    if (argc >= 3U) {
+        emit_load_ssa(e, 3U, in->src2);
+    } else {
+        emit_mov_imm64(e, 3U, 0ULL);
+    }
+    typedef uint64_t (*host_gate_t)(uint64_t, uint64_t, uint64_t, uint64_t);
+    host_gate_t    gate    = nomos_aot_dispatch_host_syscall;
+    uintptr_t      fn_addr = 0U;
+    const uint8_t* gbytes  = (const uint8_t*)(const void*)&gate;
+    uint8_t*       abytes  = (uint8_t*)(void*)&fn_addr;
+    for (size_t i = 0U; i < sizeof(fn_addr); ++i) {
+        abytes[i] = gbytes[i];
+    }
+    emit_mov_imm64(e, 9U, (uint64_t)fn_addr);
+    emit32(e, 0xD63F0120U); /* blr x9 */
+    emit_store_ssa(e, in->dst, 0U);
+#endif
+}
+
+static nomos_aot_status_t compile_arm64_internal(
+    const nir_module_t* m, uint8_t* code_buf, size_t code_capacity, bool emit_el0_svc, size_t* code_bytes_out) {
     if (m == NULL || code_buf == NULL) {
         return NOMOS_AOT_ERR_NULL;
     }
@@ -354,6 +417,26 @@ nomos_aot_compile_arm64(const nir_module_t* m, uint8_t* code_buf, size_t code_ca
                 emit32(&e, 0xD5033BBFU); /* DMB ISH hardware barrier */
                 break;
 
+            case NIR_OP_SYS_ARENA_CREATE:
+                emit_arm64_syscall(&e, emit_el0_svc, NOMOS_SYS_ARENA_CREATE, 0U, in);
+                break;
+
+            case NIR_OP_SYS_ARENA_MAP:
+                emit_arm64_syscall(&e, emit_el0_svc, NOMOS_SYS_ARENA_MAP, 2U, in);
+                break;
+
+            case NIR_OP_SYS_ARENA_SEAL:
+                emit_arm64_syscall(&e, emit_el0_svc, NOMOS_SYS_ARENA_SEAL, 1U, in);
+                break;
+
+            case NIR_OP_SYS_CHAN_SEND:
+                emit_arm64_syscall(&e, emit_el0_svc, NOMOS_SYS_CHAN_SEND, 3U, in);
+                break;
+
+            case NIR_OP_SYS_CHAN_RECV:
+                emit_arm64_syscall(&e, emit_el0_svc, NOMOS_SYS_CHAN_RECV, 1U, in);
+                break;
+
             case NIR_OP_BR:
                 fixups[fixup_count++] =
                     (branch_fixup_t){.word_index = e.count, .target_block = in->aux, .is_cbnz_x9 = false};
@@ -409,6 +492,20 @@ nomos_aot_compile_arm64(const nir_module_t* m, uint8_t* code_buf, size_t code_ca
         *code_bytes_out = e.count * 4U;
     }
     return NOMOS_AOT_OK;
+}
+
+nomos_aot_status_t
+nomos_aot_compile_arm64_el0(const nir_module_t* m, uint8_t* code_buf, size_t code_capacity, size_t* code_bytes_out) {
+    return compile_arm64_internal(m, code_buf, code_capacity, true, code_bytes_out);
+}
+
+nomos_aot_status_t
+nomos_aot_compile_arm64(const nir_module_t* m, uint8_t* code_buf, size_t code_capacity, size_t* code_bytes_out) {
+#ifdef NOMOS_FREESTANDING
+    return compile_arm64_internal(m, code_buf, code_capacity, true, code_bytes_out);
+#else
+    return compile_arm64_internal(m, code_buf, code_capacity, false, code_bytes_out);
+#endif
 }
 
 #ifndef NOMOS_FREESTANDING

@@ -31,6 +31,17 @@ typedef struct kernel_el0_pkg_ctx {
     uintptr_t        heap_arena;
 } kernel_el0_pkg_ctx_t;
 
+typedef struct kernel_el0_ipc_ctx {
+    uint32_t    tx_pid;
+    uint32_t    rx_pid;
+    nomos_cap_t tx_ep;
+    nomos_cap_t rx_ep;
+    uintptr_t   tx_code_arena;
+    uintptr_t   tx_stack_arena;
+    uintptr_t   rx_code_arena;
+    uintptr_t   rx_stack_arena;
+} kernel_el0_ipc_ctx_t;
+
 typedef struct kernel_blk_ctx {
     uintptr_t                mmio_base;
     uint32_t                 mmio_ver;
@@ -52,8 +63,11 @@ extern nomos_virtio_input_dev_t g_input_devs[NOMOS_MAX_INPUT_DEVS];
 extern nomos_hid_state_t        g_hid;
 extern nomos_el0_vas_t          g_el0_vas_app;
 extern nomos_el0_vas_t          g_el0_vas_pkg;
+extern nomos_el0_vas_t          g_el0_vas_ipc_tx;
+extern nomos_el0_vas_t          g_el0_vas_ipc_rx;
 extern uint32_t                 g_desktop_fb[NOMOS_DESKTOP_W * NOMOS_DESKTOP_H];
 extern kernel_el0_pkg_ctx_t     g_el0_pkg_ctx;
+extern kernel_el0_ipc_ctx_t     g_el0_ipc_ctx;
 extern kernel_blk_ctx_t         g_blk_ctx;
 extern nomos_blk_io_t           g_blk_io;
 extern const uint32_t           SPIRV_STUDIO_SPECTRUM[NOMOS_SPIRV_STUDIO_WORDS];

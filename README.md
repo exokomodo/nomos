@@ -9,7 +9,7 @@ See [Proposal 0004](../workspace/planning/proposals/0004-nomos.md) and
 [Design 0004](../workspace/planning/designs/0004-nomos.md) in `exokomodo/workspace` for the full
 6-layer system specification.
 
-## Implemented Architecture (`M0` – `M12`)
+## Implemented Architecture (`M0` – `M13`)
 
 - **`M0` — `DRON v2` ("Arena-DRON") & `NIR` Bytecode Verifier — `include/nomos/ndron.h`, `include/nomos/nir.h`:**
   - Zero-allocation, freestanding-clean C23 16 KB binary arena codec with O(1) interned symbols,
@@ -94,6 +94,16 @@ See [Proposal 0004](../workspace/planning/proposals/0004-nomos.md) and
   - Automatic Lisp-1 global binding of compiled & recovered `.nir` `^Package`s (`NSH_VAL_PKG_PROC`)
     so functions compiled in `Bred` or `nsh` run directly by name (e.g. `bred_live 12`, `sq 15`,
     `100 | tri-scm`).
+- **`M13` — Verified `NIR` Capability Syscall Intrinsics (`nir.sys.*`) & Cross-`ASID` `EL0 <-> EL0` Zero-Copy IPC — `include/nomos/nir.h`, `src/nomos/aot_arm64.c`, `kernel/trap_gic_arm64.c`:**
+  - Verified `NIR` capability syscall opcodes (`NIR_OP_SYS_ARENA_CREATE`, `NIR_OP_SYS_ARENA_MAP`,
+    `NIR_OP_SYS_ARENA_SEAL`, `NIR_OP_SYS_CHAN_SEND`, `NIR_OP_SYS_CHAN_RECV`) exposed natively in
+    both freestanding C23 (`sys_arena_create`, `sys_arena_map`, `sys_arena_seal`, `sys_chan_send`,
+    `sys_chan_recv`) and R7RS Scheme (`sys-arena-create`, `sys-arena-map`, `sys-arena-seal`,
+    `sys-chan-send`, `sys-chan-recv`) while statically rejecting integer-to-capability forgery.
+  - Multi-L3 `ASID`-tagged `TTBR0_EL1` dynamic Arena page-table manager and `EL0 -> EL1` `svc #0`
+    capability gate: `sys_chan_send(..., MODE_MOVE)` atomically transfers Arena ownership to a
+    separate `EL0` `ASID` process's `CSpace` while unmapping all 4 L3 PTEs + flushing `tlbi aside1is`
+    in the sender `ASID`, trapping any use-after-move in silicon (`EC = 0x24`).
 
 ## Quickstart
 

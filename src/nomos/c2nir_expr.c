@@ -412,6 +412,34 @@ static ln_val_t c_parse_primary(c_parser_t* p) {
                 res.ty = NIR_TY_VOID;
                 return res;
             }
+            if (ln_eq_lit(id_ptr, id_len, "sys_arena_create") && argc == 0U) {
+                nir_emit_sys_arena_create(p->env.mod, &res.id);
+                res.ty = NIR_TY_CAP;
+                return res;
+            }
+            if (ln_eq_lit(id_ptr, id_len, "sys_arena_map") && argc == 2U && args[0].ty == NIR_TY_CAP &&
+                args[1].ty == NIR_TY_I64) {
+                nir_emit_sys_arena_map(p->env.mod, args[0].id, args[1].id, &res.id);
+                res.ty          = NIR_TY_PTR;
+                res.elem_stride = 8U;
+                return res;
+            }
+            if (ln_eq_lit(id_ptr, id_len, "sys_arena_seal") && argc == 1U && args[0].ty == NIR_TY_CAP) {
+                nir_emit_sys_arena_seal(p->env.mod, args[0].id, &res.id);
+                res.ty = NIR_TY_CAP;
+                return res;
+            }
+            if (ln_eq_lit(id_ptr, id_len, "sys_chan_send") && argc == 3U && args[0].ty == NIR_TY_CAP &&
+                args[1].ty == NIR_TY_CAP && args[2].ty == NIR_TY_I64) {
+                nir_emit_sys_chan_send(p->env.mod, args[0].id, args[1].id, args[2].id, &res.id);
+                res.ty = NIR_TY_I64;
+                return res;
+            }
+            if (ln_eq_lit(id_ptr, id_len, "sys_chan_recv") && argc == 1U && args[0].ty == NIR_TY_CAP) {
+                nir_emit_sys_chan_recv(p->env.mod, args[0].id, &res.id);
+                res.ty = NIR_TY_CAP;
+                return res;
+            }
             c_fail(p, NOMOS_LANG_ERR_TYPE, "unknown or mistyped NIR intrinsic call");
             return res;
         }

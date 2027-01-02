@@ -73,6 +73,57 @@ static void emit_store_rsp_rax(x64_emit_t* e, uint32_t byte_off) {
     x64_u32(e, byte_off);
 }
 
+static void emit_x64_syscall(x64_emit_t* e, uint64_t sysno, uint8_t argc, const nir_inst_t* in) {
+#ifdef NOMOS_FREESTANDING
+    if (argc >= 1U) {
+        x64_b4(e, 0x48U, 0x8BU, 0xBCU, 0x24U); /* mov rdi, [rsp + src0*8] */
+        x64_u32(e, (uint32_t)in->src0 * 8U);
+    }
+    if (argc >= 2U) {
+        x64_b4(e, 0x48U, 0x8BU, 0xB4U, 0x24U); /* mov rsi, [rsp + src1*8] */
+        x64_u32(e, (uint32_t)in->src1 * 8U);
+    }
+    if (argc >= 3U) {
+        emit_load_rsp_rdx(e, (uint32_t)in->src2 * 8U);
+    }
+    x64_b1(e, 0xB8U); /* mov eax, imm32 */
+    x64_u32(e, (uint32_t)sysno);
+    x64_b2(e, 0x0FU, 0x05U); /* syscall */
+    emit_store_rsp_rax(e, (uint32_t)in->dst * 8U);
+#else
+    x64_b2(e, 0x48U, 0xBFU); /* movabs rdi, sysno */
+    x64_u64(e, sysno);
+    if (argc >= 1U) {
+        x64_b4(e, 0x48U, 0x8BU, 0xB4U, 0x24U); /* mov rsi, [rsp + src0*8] */
+        x64_u32(e, (uint32_t)in->src0 * 8U);
+    } else {
+        x64_b2(e, 0x31U, 0xF6U); /* xor esi, esi */
+    }
+    if (argc >= 2U) {
+        emit_load_rsp_rdx(e, (uint32_t)in->src1 * 8U);
+    } else {
+        x64_b2(e, 0x31U, 0xD2U); /* xor edx, edx */
+    }
+    if (argc >= 3U) {
+        emit_load_rsp_rcx(e, (uint32_t)in->src2 * 8U);
+    } else {
+        x64_b2(e, 0x31U, 0xC9U); /* xor ecx, ecx */
+    }
+    typedef uint64_t (*host_gate_t)(uint64_t, uint64_t, uint64_t, uint64_t);
+    host_gate_t    gate    = nomos_aot_dispatch_host_syscall;
+    uintptr_t      fn_addr = 0U;
+    const uint8_t* gbytes  = (const uint8_t*)(const void*)&gate;
+    uint8_t*       abytes  = (uint8_t*)(void*)&fn_addr;
+    for (size_t i = 0U; i < sizeof(fn_addr); ++i) {
+        abytes[i] = gbytes[i];
+    }
+    x64_b2(e, 0x48U, 0xB8U); /* movabs rax, fn_addr */
+    x64_u64(e, (uint64_t)fn_addr);
+    x64_b2(e, 0xFFU, 0xD0U); /* call rax */
+    emit_store_rsp_rax(e, (uint32_t)in->dst * 8U);
+#endif
+}
+
 static void emit_epilogue_ret(x64_emit_t* e, uint32_t frame_bytes) {
     /* add rsp, frame_bytes */
     x64_b3(e, 0x48U, 0x81U, 0xC4U);
@@ -313,6 +364,26 @@ nomos_aot_compile_x86_64(const nir_module_t* m, uint8_t* code_buf, size_t code_c
                 x64_b3(&e, 0x48U, 0x01U, 0xC8U); /* add rax, rcx */
                 x64_b2(&e, 0x89U, 0x10U);        /* mov [rax], edx */
                 x64_b3(&e, 0x0FU, 0xAEU, 0xF0U); /* mfence */
+                break;
+
+            case NIR_OP_SYS_ARENA_CREATE:
+                emit_x64_syscall(&e, NOMOS_SYS_ARENA_CREATE, 0U, in);
+                break;
+
+            case NIR_OP_SYS_ARENA_MAP:
+                emit_x64_syscall(&e, NOMOS_SYS_ARENA_MAP, 2U, in);
+                break;
+
+            case NIR_OP_SYS_ARENA_SEAL:
+                emit_x64_syscall(&e, NOMOS_SYS_ARENA_SEAL, 1U, in);
+                break;
+
+            case NIR_OP_SYS_CHAN_SEND:
+                emit_x64_syscall(&e, NOMOS_SYS_CHAN_SEND, 3U, in);
+                break;
+
+            case NIR_OP_SYS_CHAN_RECV:
+                emit_x64_syscall(&e, NOMOS_SYS_CHAN_RECV, 1U, in);
                 break;
 
             case NIR_OP_BR:

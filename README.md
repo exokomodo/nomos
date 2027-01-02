@@ -9,7 +9,7 @@ See [Proposal 0004](../workspace/planning/proposals/0004-nomos.md) and
 [Design 0004](../workspace/planning/designs/0004-nomos.md) in `exokomodo/workspace` for the full
 6-layer system specification.
 
-## Implemented Architecture (`M0` – `M7`)
+## Implemented Architecture (`M0` – `M8`)
 
 - **`M0` — `DRON v2` ("Arena-DRON") & `NIR` Bytecode Verifier — `include/nomos/ndron.h`, `include/nomos/nir.h`:**
   - Zero-allocation, freestanding-clean C23 16 KB binary arena codec with O(1) interned symbols,
@@ -46,12 +46,20 @@ See [Proposal 0004](../workspace/planning/proposals/0004-nomos.md) and
     masks (`TCP` / `TLS13` / `HTTPS`), and DNS domain suffixes.
   - Pure-C23 System V AMD64 `NIR -> x86_64` `W^X` AOT backend executing identical `.nir` app and
     VirtIO driver packages natively on both `aarch64` and `x86_64` CPUs.
-- **`M7` — Interactive `800x600` 60 Hz Graphical Desktop Session — `include/nomos/ui.h`, `include/nomos/virtio_nir.h`, `kernel/kmain.c`:**
-  - Embedded `8x16` ASCII glyph rasterizer, desktop menu bar, software arrow cursor, multi-window
-    chrome, and pointer hit-testing routing mouse clicks & slider drags into `^UiIntent` arenas.
+- **`M7` — Interactive `2560x1600` Retina (2x HiDPI) 60 Hz Graphical Desktop Session — `include/nomos/ui.h`, `include/nomos/virtio_nir.h`, `kernel/kmain.c`:**
+  - Embedded `8x16` ASCII glyph rasterizer with automatic 2x Retina HiDPI (`16x32`) scaling, desktop
+    menu bar, software arrow cursor, multi-window chrome, and pointer hit-testing routing mouse
+    clicks & slider drags into `^UiIntent` arenas.
   - Non-blocking `virtio-input` (`VIRTIO_DEV_INPUT = 18`) `eventq` keyboard + absolute tablet +
     relative mouse driver, unified US-QWERTY `evdev` HID translator, PL011 UART serial console,
     and stateful 60 FPS `virtio-gpu` scanout presenter (`make run`).
+- **`M8` — Hardware `EL0` Userspace Isolation & Preemptive GICv2 Timer IRQs — `kernel/arch_arm64.h`, `kernel/kmain.c`:**
+  - Per-process `ASID`-tagged `TTBR0_EL1` user page tables (`AP_RO_EL0 | PXN` `CodeArena`,
+    `AP_RW_EL0 | XN` `SP_EL0` stack, `AP_RO_EL0 | XN` sealed `DRON v2` arenas, unmapped peer arenas,
+    and `AP_RW_EL1` kernel protection).
+  - Genuine `eret` drop to `EL0` (`CurrentEL == 0`), `EL0 -> EL1` `svc #0` syscall bridge, non-fatal
+    `EL0` synchronous fault containment, and ARM GICv2 + Generic Virtual Timer (`INTID 27`)
+    preemptive thread scheduling across `VBAR_EL1 + 0x280` & `+ 0x480`.
 
 ## Quickstart
 

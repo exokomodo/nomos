@@ -9,7 +9,7 @@ See [Proposal 0004](../workspace/planning/proposals/0004-nomos.md) and
 [Design 0004](../workspace/planning/designs/0004-nomos.md) in `exokomodo/workspace` for the full
 6-layer system specification.
 
-## Implemented Architecture (`M0` – `M11`)
+## Implemented Architecture (`M0` – `M12`)
 
 - **`M0` — `DRON v2` ("Arena-DRON") & `NIR` Bytecode Verifier — `include/nomos/ndron.h`, `include/nomos/nir.h`:**
   - Zero-allocation, freestanding-clean C23 16 KB binary arena codec with O(1) interned symbols,
@@ -85,6 +85,15 @@ See [Proposal 0004](../workspace/planning/proposals/0004-nomos.md) and
     `nomos_store_load_block_device`) with atomic Sector-1 commit ordering and streaming
     `BLAKE3-256` verification over both the Root CAS table and sealed `DRON v2` object stream,
     preserving compiled `.nir` `^Package`s and `Bred` `^TextBuffer` documents across reboots.
+- **`M12` — 4-Workspace Tiling/Floating Window Manager, Strict Clipping & Direct `nsh` Package Commands — `include/nomos/ui.h`, `include/nomos/nsh.h`, `kernel/kmain.c`:**
+  - Strict window-interior pixel & vector-glyph clipping (`nomos_clip_rect_t`) paired with dynamic
+    60 Hz immediate-mode window reflow so terminal scrollback, prompts, and widgets never overflow.
+  - 4-Workspace Desktop Manager (`1:Split`, `2:Shell`, `3:Bred`, `4:Studio` via top-bar pills,
+    `F1..F4` / `Ctrl+1..4`, or `ws 1..4`) supporting both `WM: Tiled` (with draggable vertical &
+    horizontal splitters) and `WM: Float` (with bottom-right corner resize grips).
+  - Automatic Lisp-1 global binding of compiled & recovered `.nir` `^Package`s (`NSH_VAL_PKG_PROC`)
+    so functions compiled in `Bred` or `nsh` run directly by name (e.g. `bred_live 12`, `sq 15`,
+    `100 | tri-scm`).
 
 ## Quickstart
 

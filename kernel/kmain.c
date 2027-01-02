@@ -65,8 +65,9 @@
 #define NOMOS_DESKTOP_W 2560U
 #define NOMOS_DESKTOP_H 1600U
 #define NOMOS_MAX_INPUT_DEVS 4U
-#define NOMOS_TERM_LINES 14U
-#define NOMOS_TERM_COLS 80U
+#define NOMOS_TERM_HIST_MAX 64U
+#define NOMOS_TERM_LINE_CAP 160U
+#define NOMOS_TERM_MAX_VIS_ROWS 26U
 
 /* 16 KB-aligned physical Arena slab pool (80 usable slabs + 1 pad slab for UEFI load base) */
 static uint8_t g_phys_arena_pool[81U * NDRON_ARENA_QUANTUM] __attribute__((aligned(NDRON_ARENA_QUANTUM)));
@@ -94,9 +95,12 @@ static nomos_el0_vas_t          g_el0_vas_app __attribute__((aligned(4096)));
 static nomos_el0_vas_t          g_el0_vas_pkg __attribute__((aligned(4096)));
 static uint32_t                 g_desktop_fb[NOMOS_DESKTOP_W * NOMOS_DESKTOP_H] __attribute__((aligned(4096)));
 
-/* Interactive nsh terminal scrollback & command buffer */
-static char     g_term_lines[NOMOS_TERM_LINES][NOMOS_TERM_COLS + 1U];
-static uint32_t g_term_line_count = 0U;
+/* Interactive nsh terminal logical history ring & dynamic reflow buffer */
+static char     g_term_hist[NOMOS_TERM_HIST_MAX][NOMOS_TERM_LINE_CAP];
+static uint32_t g_term_head  = 0U;
+static uint32_t g_term_count = 0U;
+static char     g_term_vis_rows[NOMOS_TERM_MAX_VIS_ROWS][NOMOS_TERM_LINE_CAP];
+static char     g_term_rev_rows[NOMOS_TERM_MAX_VIS_ROWS][NOMOS_TERM_LINE_CAP];
 static char     g_cmd_buf[256];
 static uint32_t g_cmd_len = 0U;
 static char     g_eval_fmt_buf[2048];
@@ -506,21 +510,25 @@ static void k_append_hex32(char* dst, size_t cap, uint32_t v) {
     k_append_str(dst, cap, buf);
 }
 
+static void term_clear(void) {
+    g_term_head  = 0U;
+    g_term_count = 0U;
+}
+
 static void term_push_raw_line(const char* s, size_t len) {
-    char* row = NULL;
-    if (g_term_line_count < NOMOS_TERM_LINES) {
-        row = g_term_lines[g_term_line_count++];
+    uint32_t idx = 0U;
+    if (g_term_count < NOMOS_TERM_HIST_MAX) {
+        idx = (g_term_head + g_term_count) % NOMOS_TERM_HIST_MAX;
+        g_term_count++;
     } else {
-        for (uint32_t i = 1U; i < NOMOS_TERM_LINES; ++i) {
-            memcpy(g_term_lines[i - 1U], g_term_lines[i], NOMOS_TERM_COLS + 1U);
-        }
-        row = g_term_lines[NOMOS_TERM_LINES - 1U];
+        idx         = g_term_head;
+        g_term_head = (g_term_head + 1U) % NOMOS_TERM_HIST_MAX;
     }
-    size_t n = len < NOMOS_TERM_COLS ? len : NOMOS_TERM_COLS;
+    size_t n = len < (NOMOS_TERM_LINE_CAP - 1U) ? len : (NOMOS_TERM_LINE_CAP - 1U);
     for (size_t i = 0U; i < n; ++i) {
-        row[i] = s[i];
+        g_term_hist[idx][i] = s[i];
     }
-    row[n] = '\0';
+    g_term_hist[idx][n] = '\0';
 }
 
 static void term_println(const char* s) {
@@ -531,9 +539,116 @@ static void term_println(const char* s) {
     }
     size_t off = 0U;
     while (off < total) {
-        size_t chunk = (total - off) > NOMOS_TERM_COLS ? NOMOS_TERM_COLS : (total - off);
-        term_push_raw_line(s + off, chunk);
-        off += chunk;
+        size_t nl = off;
+        while (nl < total && s[nl] != '\n') {
+            nl++;
+        }
+        size_t seg_len = nl - off;
+        if (seg_len == 0U) {
+            term_push_raw_line("", 0U);
+        } else {
+            size_t pos = 0U;
+            while (pos < seg_len) {
+                size_t chunk =
+                    (seg_len - pos) > (NOMOS_TERM_LINE_CAP - 4U) ? (NOMOS_TERM_LINE_CAP - 4U) : (seg_len - pos);
+                term_push_raw_line(s + off + pos, chunk);
+                pos += chunk;
+            }
+        }
+        off = (nl < total && s[nl] == '\n') ? (nl + 1U) : nl;
+    }
+}
+
+/* Dynamically wraps logical history lines to `wrap_cols` and caps strictly to `max_rows` */
+static uint32_t term_collect_wrapped_rows(uint32_t max_rows,
+                                          uint32_t wrap_cols,
+                                          char     out_rows[NOMOS_TERM_MAX_VIS_ROWS][NOMOS_TERM_LINE_CAP]) {
+    if (max_rows > NOMOS_TERM_MAX_VIS_ROWS) {
+        max_rows = NOMOS_TERM_MAX_VIS_ROWS;
+    }
+    if (wrap_cols < 16U) {
+        wrap_cols = 16U;
+    }
+    if (wrap_cols > NOMOS_TERM_LINE_CAP - 4U) {
+        wrap_cols = NOMOS_TERM_LINE_CAP - 4U;
+    }
+    if (max_rows == 0U || g_term_count == 0U) {
+        return 0U;
+    }
+
+    uint32_t rev_cnt = 0U;
+    for (uint32_t back = 0U; back < g_term_count && rev_cnt < max_rows; ++back) {
+        uint32_t    hidx = (g_term_head + g_term_count - 1U - back) % NOMOS_TERM_HIST_MAX;
+        const char* line = g_term_hist[hidx];
+        size_t      len  = k_strlen(line);
+        if (len == 0U) {
+            g_term_rev_rows[rev_cnt][0] = '\0';
+            rev_cnt++;
+            continue;
+        }
+        uint32_t chunks = (uint32_t)((len + wrap_cols - 1U) / wrap_cols);
+        for (uint32_t c = chunks; c >= 1U && rev_cnt < max_rows; --c) {
+            size_t start = (size_t)(c - 1U) * wrap_cols;
+            size_t clen  = (len - start) > wrap_cols ? wrap_cols : (len - start);
+            for (size_t k = 0U; k < clen; ++k) {
+                g_term_rev_rows[rev_cnt][k] = line[start + k];
+            }
+            g_term_rev_rows[rev_cnt][clen] = '\0';
+            rev_cnt++;
+        }
+    }
+
+    for (uint32_t r = 0U; r < rev_cnt; ++r) {
+        memcpy(out_rows[r], g_term_rev_rows[rev_cnt - 1U - r], NOMOS_TERM_LINE_CAP);
+    }
+    return rev_cnt;
+}
+
+static void render_nsh_ui_frame(uint32_t           win_slot,
+                                const char* const* btn_ids,
+                                const char* const* btn_labels,
+                                int32_t*           clicked_btn_out,
+                                const char*        cmd_text,
+                                uint32_t           cmd_len,
+                                bool               show_caret,
+                                uint32_t           accent_rgba) {
+    int32_t wx = 28, wy = 76, ww = 1380, wh = 680;
+    (void)nomos_compositor_get_window_rect(&g_compositor, win_slot, &wx, &wy, &ww, &wh, NULL);
+    int32_t s = g_nsh_ui.scale >= 2 ? 2 : 1;
+
+    nomos_ui_begin(&g_nsh_ui, "Nomos Shell (nsh) - Lisp-1 DRON REPL", wx, wy, ww, wh);
+    (void)nomos_ui_button_row(&g_nsh_ui, 5U, btn_ids, btn_labels, clicked_btn_out);
+
+    int32_t  prompt_y  = wy + wh - 24 * s;
+    int32_t  avail_h   = (prompt_y - 4 * s) - g_nsh_ui.layout_cursor_y;
+    uint32_t max_rows  = (avail_h >= 22 * s) ? (uint32_t)(avail_h / (22 * s)) : 0U;
+    uint32_t wrap_cols = (ww > 180 * s) ? (uint32_t)((ww - 24 * s) / (8 * s)) : 20U;
+    if (wrap_cols > 152U) {
+        wrap_cols = 152U;
+    }
+
+    uint32_t vis_cnt = term_collect_wrapped_rows(max_rows, wrap_cols, g_term_vis_rows);
+    for (uint32_t i = 0U; i < vis_cnt; ++i) {
+        const char* ln = g_term_vis_rows[i];
+        bool is_hl = (ln[0] == '=' && ln[1] == '>') || (ln[0] == ' ' && ln[1] == ' ' && ln[2] == ' ' && ln[3] == '^');
+        nomos_ui_label(&g_nsh_ui, ":ln", ln, is_hl ? accent_rgba : 0U);
+    }
+
+    if (prompt_y > g_nsh_ui.win_y + 26 * s) {
+        uint32_t    max_cmd_vis = (wrap_cols > 8U) ? (wrap_cols - 8U) : 12U;
+        const char* visible_cmd = cmd_text;
+        if (cmd_len > max_cmd_vis) {
+            visible_cmd = cmd_text + (cmd_len - max_cmd_vis);
+        }
+        char prompt_line[160];
+        prompt_line[0] = '\0';
+        k_append_str(prompt_line, sizeof(prompt_line), "nsh> ");
+        k_append_str(prompt_line, sizeof(prompt_line), visible_cmd);
+        if (show_caret) {
+            k_append_str(prompt_line, sizeof(prompt_line), "_");
+        }
+        g_nsh_ui.layout_cursor_y = prompt_y;
+        nomos_ui_label(&g_nsh_ui, ":prompt", prompt_line, accent_rgba);
     }
 }
 
@@ -604,11 +719,13 @@ static bool compile_and_run_bred_el0(int64_t arg_x0, int64_t* result_out, char* 
     static char src_buf[4096];
     size_t      src_len = nomos_bred_to_string(&g_bred, src_buf, sizeof(src_buf));
 
-    nir_module_t        mod;
-    nomos_lang_diag_t   diag;
+    nir_module_t      mod;
+    nomos_lang_diag_t diag;
+    char              fn_name[32];
+    fn_name[0]                 = '\0';
     bool                is_scm = (g_bred.lang == NOMOS_BRED_LANG_SCHEME);
-    nomos_lang_status_t cst    = is_scm ? nomos_scm2nir_compile(src_buf, src_len, &mod, NULL, 0U, &diag)
-                                        : nomos_c2nir_compile(src_buf, src_len, &mod, NULL, 0U, &diag);
+    nomos_lang_status_t cst = is_scm ? nomos_scm2nir_compile(src_buf, src_len, &mod, fn_name, sizeof(fn_name), &diag)
+                                     : nomos_c2nir_compile(src_buf, src_len, &mod, fn_name, sizeof(fn_name), &diag);
     if (cst != NOMOS_LANG_OK) {
         status_buf[0] = '\0';
         k_append_str(status_buf, status_cap, "[Compile Error L");
@@ -618,28 +735,28 @@ static bool compile_and_run_bred_el0(int64_t arg_x0, int64_t* result_out, char* 
         term_println(status_buf);
         return false;
     }
+    if (fn_name[0] == '\0') {
+        k_append_str(fn_name, sizeof(fn_name), is_scm ? "bred-live" : "bred_live");
+    }
 
-    nomos_cap_t pkg_cap       = NOMOS_CAP_INVALID;
-    void*       pkg_mem       = NULL;
-    char        oid_short[17] = "in-mem";
+    bool     inject_ptr = (mod.param_count >= 1U && mod.param_types[0] == (uint8_t)NIR_TY_PTR);
+    uint32_t i64_cnt    = inject_ptr ? ((uint32_t)mod.param_count - 1U) : (uint32_t)mod.param_count;
+
+    nomos_cap_t pkg_cap = NOMOS_CAP_INVALID;
+    void*       pkg_mem = NULL;
     if (nomos_sys_arena_create(&g_kernel, g_nsh.shell_pid, &pkg_cap, &pkg_mem) == NOMOS_OK) {
-        if (nomos_package_build_nir(pkg_mem, "bred-live", is_scm ? "scheme" : "c23", &mod, NULL) == NOMOS_OK) {
+        if (nomos_package_build_nir(pkg_mem, fn_name, is_scm ? "scheme" : "c23", &mod, NULL) == NOMOS_OK) {
             nomos_oid_t poid;
             if (nomos_store_put(&g_store, g_nsh.shell_pid, &pkg_cap, &poid) == NOMOS_OK) {
                 (void)nomos_store_attach_to_root(&g_store, g_nsh.shell_pid, g_nsh.active_root_cap, &poid);
-                char hex[65];
-                nomos_blake3_hex(poid.bytes, hex);
-                memcpy(oid_short, hex, 12U);
-                oid_short[12] = '\0';
+                nomos_nsh_bind_package(&g_nsh, fn_name, (uint8_t)i64_cnt);
             }
         }
         (void)nomos_sys_cap_drop(&g_kernel, g_nsh.shell_pid, pkg_cap);
     }
 
-    bool     inject_ptr = (mod.param_count >= 1U && mod.param_types[0] == (uint8_t)NIR_TY_PTR);
-    uint32_t i64_cnt    = inject_ptr ? ((uint32_t)mod.param_count - 1U) : (uint32_t)mod.param_count;
-    int64_t  args[2]    = {arg_x0, 0};
-    int64_t  ret_val    = 0;
+    int64_t args[2] = {arg_x0, 0};
+    int64_t ret_val = 0;
     if (!kernel_nsh_exec_nir_el0(&g_el0_pkg_ctx, &mod, inject_ptr, args, i64_cnt > 2U ? 2U : i64_cnt, &ret_val)) {
         status_buf[0] = '\0';
         k_append_str(status_buf, status_cap, "[EL0 ASID=2 Fault Contained!] Execution trapped safely by MMU");
@@ -651,12 +768,26 @@ static bool compile_and_run_bred_el0(int64_t arg_x0, int64_t* result_out, char* 
         *result_out = ret_val;
     }
     status_buf[0] = '\0';
-    k_append_str(status_buf, status_cap, "[EL0 ASID=2 OK] bred-live(");
-    k_append_i64(status_buf, status_cap, arg_x0);
+    k_append_str(status_buf, status_cap, "[EL0 OK] ");
+    k_append_str(status_buf, status_cap, fn_name);
+    k_append_str(status_buf, status_cap, "(");
+    if (i64_cnt >= 1U) {
+        k_append_i64(status_buf, status_cap, arg_x0);
+    }
+    if (i64_cnt >= 2U) {
+        k_append_str(status_buf, status_cap, ", 0");
+    }
     k_append_str(status_buf, status_cap, ") => ");
     k_append_i64(status_buf, status_cap, ret_val);
-    k_append_str(status_buf, status_cap, "  |  @blake3/");
-    k_append_str(status_buf, status_cap, oid_short);
+    k_append_str(status_buf, status_cap, " | Run in nsh: ");
+    k_append_str(status_buf, status_cap, fn_name);
+    if (i64_cnt >= 1U) {
+        k_append_str(status_buf, status_cap, " ");
+        k_append_i64(status_buf, status_cap, arg_x0);
+    }
+    if (i64_cnt >= 2U) {
+        k_append_str(status_buf, status_cap, " 0");
+    }
     term_println(status_buf);
     return true;
 }
@@ -742,13 +873,34 @@ static void exec_interactive_nsh_command(const char*       raw_line,
     term_println(echo_line);
 
     if (k_streq(raw_line, "clear")) {
-        g_term_line_count = 0U;
+        term_clear();
         return;
     }
     if (k_streq(raw_line, "help")) {
-        term_println("Commands: ps  |  run-el0 'fib-c23 12  |  run-el0 'persist-cube 9  |  save-store");
-        term_println("          compile-c 'sq \"long sq(long x) { return x * x; }\"  |  run-el0 'sq 9");
-        term_println("          compile-scm 'dbl \"(define (dbl x) (+ x x))\"  |  query-tag 'Package  |  poweroff");
+        term_println("Direct packages: fib-c23 12  |  persist-cube 9  |  bred_live 12  |  100 | tri-scm");
+        term_println("Compile & save:  compile-c 'sq \"long sq(long x) { return x * x; }\"  ->  sq 15");
+        term_println("Workspaces/WM:   ws 1..4 (or F1..F4)  |  tile / float (or F5)  |  save-store  |  poweroff");
+        return;
+    }
+    if (k_streq(raw_line, "tile")) {
+        g_compositor.wm_mode = NOMOS_WM_TILED;
+        term_println("=> WM: tiled mode (drag splitter dividers to resize panes)");
+        return;
+    }
+    if (k_streq(raw_line, "float")) {
+        g_compositor.wm_mode = NOMOS_WM_FLOAT;
+        term_println("=> WM: floating mode (drag titlebar to move, bottom-right grip to resize)");
+        return;
+    }
+    if (raw_line[0] == 'w' && raw_line[1] == 's' && raw_line[2] == ' ' && raw_line[3] >= '1' && raw_line[3] <= '4' &&
+        raw_line[4] == '\0') {
+        uint32_t ws_idx = (uint32_t)(raw_line[3] - '1');
+        (void)nomos_compositor_switch_workspace(&g_compositor, ws_idx);
+        char wmsg[48];
+        wmsg[0] = '\0';
+        k_append_str(wmsg, sizeof(wmsg), "=> switched to workspace ");
+        k_append_i64(wmsg, sizeof(wmsg), (int64_t)(ws_idx + 1U));
+        term_println(wmsg);
         return;
     }
     if (k_streq(raw_line, "el0-test")) {
@@ -789,6 +941,38 @@ static void exec_interactive_nsh_command(const char*       raw_line,
         uart_puts(err_msg);
         uart_putc('\n');
         return;
+    }
+
+    /* Format lists of structured DRON tagged/map objects (`ps`, `query-tag 'Package`) one item per line! */
+    if (res != NSH_NIL_REF && g_nsh.nodes[res].kind == (uint8_t)NSH_VAL_CONS) {
+        nsh_ref_t first_el = g_nsh.nodes[res].car;
+        if (first_el != NSH_NIL_REF && (g_nsh.nodes[first_el].kind == (uint8_t)NSH_VAL_TAGGED ||
+                                        g_nsh.nodes[first_el].kind == (uint8_t)NSH_VAL_MAP)) {
+            nsh_ref_t cur    = res;
+            bool      is_fst = true;
+            while (cur != NSH_NIL_REF && g_nsh.nodes[cur].kind == (uint8_t)NSH_VAL_CONS) {
+                nsh_ref_t item    = g_nsh.nodes[cur].car;
+                nsh_ref_t nxt     = g_nsh.nodes[cur].cdr;
+                bool      is_last = (nxt == NSH_NIL_REF || g_nsh.nodes[nxt].kind != (uint8_t)NSH_VAL_CONS);
+                g_eval_fmt_buf[0] = '\0';
+                k_append_str(g_eval_fmt_buf, sizeof(g_eval_fmt_buf), is_fst ? "=> (" : "   ");
+                size_t pfx_len = k_strlen(g_eval_fmt_buf);
+                size_t wlen    = 0U;
+                if (nomos_nsh_format(
+                        &g_nsh, item, g_eval_fmt_buf + pfx_len, sizeof(g_eval_fmt_buf) - pfx_len - 2U, &wlen) ==
+                    NSH_OK) {
+                    if (is_last) {
+                        k_append_str(g_eval_fmt_buf, sizeof(g_eval_fmt_buf), ")");
+                    }
+                    term_println(g_eval_fmt_buf);
+                    uart_puts(g_eval_fmt_buf);
+                    uart_putc('\n');
+                }
+                is_fst = false;
+                cur    = nxt;
+            }
+            return;
+        }
     }
 
     g_eval_fmt_buf[0] = '=';
@@ -1201,23 +1385,23 @@ void nomos_kmain(void) {
                 "M11 compile-c persist-cube failed");
     }
 
-    /* Execute `.nir` `^Package`s in hardware `EL0` (`ASID=2`) — directly from disk on Warm Boot 2! */
-    KASSERT(nomos_nsh_eval_line(&g_nsh, "run-el0 'fib-c23 12 | add 6", &nsh_res) == NSH_OK &&
+    /* Execute `.nir` `^Package`s directly by name in `nsh` (Lisp-1 auto-bound) AND via `run-el0` (`ASID=2`)! */
+    KASSERT(nomos_nsh_eval_line(&g_nsh, "fib-c23 12 | add 6", &nsh_res) == NSH_OK &&
                 nomos_nsh_as_int(&g_nsh, nsh_res) == 150,
-            "M9 run-el0 fib-c23 failed");
-    KASSERT(nomos_nsh_eval_line(&g_nsh, "100 | run-el0 'tri-scm", &nsh_res) == NSH_OK &&
+            "M12 direct fib-c23 failed");
+    KASSERT(nomos_nsh_eval_line(&g_nsh, "100 | tri-scm", &nsh_res) == NSH_OK &&
                 nomos_nsh_as_int(&g_nsh, nsh_res) == 5050,
-            "M9 run-el0 tri-scm failed");
-    KASSERT(nomos_nsh_eval_line(&g_nsh, "run-el0 'arena-probe 128", &nsh_res) == NSH_OK &&
+            "M12 direct tri-scm failed");
+    KASSERT(nomos_nsh_eval_line(&g_nsh, "arena-probe 128", &nsh_res) == NSH_OK &&
                 nomos_nsh_as_int(&g_nsh, nsh_res) == 777,
             "M9 run-el0 in-bounds manual memory failed");
     uint64_t faults_before = g_el0_contained_faults;
-    KASSERT(nomos_nsh_eval_line(&g_nsh, "run-el0 'arena-probe 2048", &nsh_res) == NSH_ERR_EXEC &&
+    KASSERT(nomos_nsh_eval_line(&g_nsh, "arena-probe 2048", &nsh_res) == NSH_ERR_EXEC &&
                 g_el0_contained_faults == faults_before + 1ULL,
             "M9 run-el0 OOB manual memory fault not contained by ASID=2 MMU!");
-    KASSERT(nomos_nsh_eval_line(&g_nsh, "run-el0 'persist-cube 9", &nsh_res) == NSH_OK &&
+    KASSERT(nomos_nsh_eval_line(&g_nsh, "persist-cube 9", &nsh_res) == NSH_OK &&
                 nomos_nsh_as_int(&g_nsh, nsh_res) == 729,
-            "M11 run-el0 persist-cube failed!");
+            "M11 persist-cube failed!");
     sys_root = g_nsh.active_root_cap;
 
     if (recovered_from_disk) {
@@ -1227,16 +1411,37 @@ void nomos_kmain(void) {
     }
     uart_puts("[NOMOS] M4/M9 nsh + C23/Scheme->NIR @ EL0 (ASID=2) OK: fib-c23(12)+6=150, tri-scm(100)=5050\n");
 
-    /* M5, M7 & M10: Register 3 overlapping draggable 2x Retina Z-ordered windows (`nsh`, `Studio`, `Bred IDE`) */
+    /* M7: Initialize any attached VirtIO-Input (keyboard / tablet / mouse) HID devices */
+    uint32_t active_inputs = 0U;
+    for (uint32_t i = 0U; i < input_dev_count; ++i) {
+        nomos_cap_t in_dma_cap = NOMOS_CAP_INVALID;
+        void*       in_dma_mem = NULL;
+        if (nomos_sys_arena_create(&g_kernel, drv_pid, &in_dma_cap, &in_dma_mem) == NOMOS_OK &&
+            nomos_virtio_input_init(
+                &g_input_devs[active_inputs], input_mmios[i], input_vers[i], in_dma_mem, aot_notify)) {
+            active_inputs++;
+        }
+    }
+
+    /* Use full 2560x1600 Retina scanout for interactive GUI; fast 640x400 scanout in headless CI */
+    uint32_t scan_w     = (active_inputs > 0U) ? NOMOS_DESKTOP_W : 640U;
+    uint32_t scan_h     = (active_inputs > 0U) ? NOMOS_DESKTOP_H : 400U;
+    int32_t  desk_scale = (scan_w >= 1600U) ? 2 : 1;
+    nomos_hid_init(&g_hid, (int32_t)scan_w, (int32_t)scan_h);
+
+    /* M5, M7, M10 & M12: Register 3 Windows (`nsh`, `Studio`, `Bred`) under 4-Workspace Tiling/Floating WM */
     uint32_t bred_pid = 0U;
     KASSERT(nomos_sys_spawn(&g_kernel, init_pid, "bred", NOMOS_CAP_INVALID, NOMOS_XFER_MOVE, &bred_pid, NULL, NULL) ==
                 NOMOS_OK,
             "spawn bred");
 
     nomos_compositor_init(&g_compositor, &g_kernel, comp_pid);
-    nomos_compositor_set_scale(&g_compositor, 2);
+    nomos_compositor_set_scale(&g_compositor, desk_scale);
+    nomos_compositor_enable_wm(&g_compositor, (int32_t)scan_w, (int32_t)scan_h, NOMOS_WM_TILED);
+    g_compositor.split_x_permille = 580;
+    g_compositor.split_y_permille = 460;
 
-    /* Window 1 (Top-Left: 1380 x 720 Retina): `Nomos Shell (nsh)` -> slot 1 */
+    /* Window 1: `Nomos Shell (nsh)` -> slot 1 (Workspaces `1:Split` + `2:Shell` fullscreen) */
     nomos_cap_t nsh_ui_w      = NOMOS_CAP_INVALID;
     nomos_cap_t nsh_ui_r_app  = NOMOS_CAP_INVALID;
     nomos_cap_t nsh_ui_r_comp = NOMOS_CAP_INVALID;
@@ -1252,10 +1457,13 @@ void nomos_kmain(void) {
                 NOMOS_OK,
             "reg nsh win");
     const uint32_t nsh_win_slot = 1U;
+    (void)nomos_compositor_set_window_workspaces(&g_compositor, nsh_win_slot, (uint8_t)((1U << 0) | (1U << 1)));
+    (void)nomos_compositor_set_window_pos(&g_compositor, nsh_win_slot, 18 * desk_scale, 36 * desk_scale);
+    (void)nomos_compositor_set_window_size(&g_compositor, nsh_win_slot, 690 * desk_scale, 340 * desk_scale);
     nomos_ui_client_init(&g_nsh_ui, &g_kernel, nsh_pid, nsh_ui_w, nsh_ev_recv);
-    nomos_ui_set_scale(&g_nsh_ui, 2);
+    nomos_ui_set_scale(&g_nsh_ui, desk_scale);
 
-    /* Window 2 (Right: 952 x 1492 Retina): `Signal Studio + EL0 Supervisor` -> slot 2 */
+    /* Window 2: `Signal Studio + EL0 Supervisor` -> slot 2 (Workspaces `1:Split` + `4:Studio` fullscreen) */
     nomos_cap_t ui_w      = NOMOS_CAP_INVALID;
     nomos_cap_t ui_r_app  = NOMOS_CAP_INVALID;
     nomos_cap_t ui_r_comp = NOMOS_CAP_INVALID;
@@ -1274,15 +1482,26 @@ void nomos_kmain(void) {
     KASSERT(nomos_compositor_register_window(
                 &g_compositor, studio_pid, ui_r_comp, ev_send, &ui_inspect_cap, &ui_act_cap) == NOMOS_OK,
             "reg studio win");
+    const uint32_t studio_win_slot = 2U;
+    (void)nomos_compositor_set_window_workspaces(&g_compositor, studio_win_slot, (uint8_t)((1U << 0) | (1U << 3)));
+    (void)nomos_compositor_set_window_pos(&g_compositor, studio_win_slot, 770 * desk_scale, 36 * desk_scale);
+    (void)nomos_compositor_set_window_size(&g_compositor, studio_win_slot, 490 * desk_scale, 740 * desk_scale);
 
     nomos_ui_client_init(&g_studio_ui, &g_kernel, studio_pid, ui_w, ev_recv);
-    nomos_ui_set_scale(&g_studio_ui, 2);
+    nomos_ui_set_scale(&g_studio_ui, desk_scale);
     int64_t gain_db   = -12;
     int64_t cutoff_hz = 2400;
 
-    nomos_ui_begin(&g_studio_ui, "Signal Studio + EL0 Supervisor", 1580, 76, 952, 1492);
-    (void)nomos_ui_canvas_spirv(
-        &g_studio_ui, ":viz", 920, 240, SPIRV_STUDIO_SPECTRUM, sizeof(SPIRV_STUDIO_SPECTRUM) / 4U, 0xFF15243BU);
+    int32_t st_x = 0, st_y = 0, st_w = 480 * desk_scale, st_h = 740 * desk_scale;
+    (void)nomos_compositor_get_window_rect(&g_compositor, studio_win_slot, &st_x, &st_y, &st_w, &st_h, NULL);
+    nomos_ui_begin(&g_studio_ui, "Signal Studio + EL0 Supervisor", st_x, st_y, st_w, st_h);
+    (void)nomos_ui_canvas_spirv(&g_studio_ui,
+                                ":viz",
+                                st_w - 16 * desk_scale,
+                                80 * desk_scale,
+                                SPIRV_STUDIO_SPECTRUM,
+                                sizeof(SPIRV_STUDIO_SPECTRUM) / 4U,
+                                0xFF15243BU);
     (void)nomos_ui_slider(&g_studio_ui, ":gain", "Gain (dB)", &gain_db, -60, 6);
     (void)nomos_ui_slider(&g_studio_ui, ":cutoff", "Cutoff (Hz)", &cutoff_hz, 200, 8000);
     KASSERT(nomos_ui_end(&g_studio_ui, NULL) == NOMOS_OK, "ui end 1");
@@ -1299,16 +1518,20 @@ void nomos_kmain(void) {
             "intent parse");
     KASSERT(nomos_compositor_act(&g_compositor, agent_pid, ui_act_cap, intent_cap) == NOMOS_OK, "agent act");
 
-    nomos_ui_begin(&g_studio_ui, "Signal Studio + EL0 Supervisor", 1580, 76, 952, 1492);
-    (void)nomos_ui_canvas_spirv(
-        &g_studio_ui, ":viz", 920, 240, SPIRV_STUDIO_SPECTRUM, sizeof(SPIRV_STUDIO_SPECTRUM) / 4U, 0xFF15243BU);
+    nomos_ui_begin(&g_studio_ui, "Signal Studio + EL0 Supervisor", st_x, st_y, st_w, st_h);
+    (void)nomos_ui_canvas_spirv(&g_studio_ui,
+                                ":viz",
+                                st_w - 16 * desk_scale,
+                                80 * desk_scale,
+                                SPIRV_STUDIO_SPECTRUM,
+                                sizeof(SPIRV_STUDIO_SPECTRUM) / 4U,
+                                0xFF15243BU);
     bool slider_updated = nomos_ui_slider(&g_studio_ui, ":gain", "Gain (dB)", &gain_db, -60, 6);
     (void)nomos_ui_slider(&g_studio_ui, ":cutoff", "Cutoff (Hz)", &cutoff_hz, 200, 8000);
     KASSERT(slider_updated && gain_db == -3, "AI agent UiAct slider update failed");
     KASSERT(nomos_ui_end(&g_studio_ui, NULL) == NOMOS_OK, "ui end 2");
 
-    /* Window 3 (Overlapping Bottom-Left: 1440 x 880 Retina): `Bred Code Editor - Live C23/Scheme -> NIR @ EL0` -> slot
-     * 3 */
+    /* Window 3: `Bred Code Editor` -> slot 3 (Workspaces `1:Split` + `3:Bred` fullscreen) */
     nomos_cap_t bred_ui_w      = NOMOS_CAP_INVALID;
     nomos_cap_t bred_ui_r_app  = NOMOS_CAP_INVALID;
     nomos_cap_t bred_ui_r_comp = NOMOS_CAP_INVALID;
@@ -1325,8 +1548,11 @@ void nomos_kmain(void) {
                 NOMOS_OK,
             "reg bred win");
     const uint32_t bred_win_slot = 3U;
+    (void)nomos_compositor_set_window_workspaces(&g_compositor, bred_win_slot, (uint8_t)((1U << 0) | (1U << 2)));
+    (void)nomos_compositor_set_window_pos(&g_compositor, bred_win_slot, 48 * desk_scale, 356 * desk_scale);
+    (void)nomos_compositor_set_window_size(&g_compositor, bred_win_slot, 710 * desk_scale, 420 * desk_scale);
     nomos_ui_client_init(&g_bred_ui, &g_kernel, bred_pid, bred_ui_w, bred_ev_recv);
-    nomos_ui_set_scale(&g_bred_ui, 2);
+    nomos_ui_set_scale(&g_bred_ui, desk_scale);
 
     nomos_cap_t bred_buf_w      = NOMOS_CAP_INVALID;
     nomos_cap_t bred_buf_r_app  = NOMOS_CAP_INVALID;
@@ -1336,7 +1562,7 @@ void nomos_kmain(void) {
             "bred buf share");
 
     nomos_bred_init(&g_bred, "bred_live.c", NOMOS_BRED_LANG_C23);
-    g_bred.visible_rows = 16U;
+    g_bred.visible_rows = 14U;
     bool restored_bred  = false;
     if (recovered_from_disk) {
         nomos_dl_query_t tbq;
@@ -1350,7 +1576,7 @@ void nomos_kmain(void) {
             tb_hits > 0U) {
             uint32_t last_tb = (tb_hits <= 8U ? tb_hits : 8U) - 1U;
             if (nomos_bred_load_dron(&g_bred, tb_arenas[last_tb], NDRON_ARENA_QUANTUM) == NOMOS_OK) {
-                g_bred.visible_rows = 16U;
+                g_bred.visible_rows = 14U;
                 restored_bred       = true;
             }
         }
@@ -1361,9 +1587,19 @@ void nomos_kmain(void) {
     }
     KASSERT(nomos_bred_publish_slot(&g_bred, &g_kernel, bred_pid, bred_buf_w, NULL) == NOMOS_OK, "bred publish");
 
+    /* Seed initial nsh scrollback banner BEFORE compiling Bred so `[EL0 OK] ... | Run in nsh:` appears below banner */
+    term_println("Nomos Lisp-1 Shell (nsh) - Workspaces 1..4 (Top Bar / F1..F4) | Drag Splitters to Resize");
+    term_println("  fib-c23 12  |  persist-cube 9  |  bred_live 12  |  query-tag 'Package  |  help");
+    term_println("------------------------------------------------------------------------------------");
+    if (recovered_from_disk) {
+        term_println("[boot] M11 Cross-Reboot Recovery: BLAKE3-verified store & Bred buffer from virtio-blk!");
+    } else {
+        term_println("[boot] M11 Checkpoint: formatted & persisted BLAKE3 store to virtio-blk!");
+    }
+
     int64_t bred_arg_x0   = 12;
     int64_t bred_boot_ret = 0;
-    char    bred_status[112];
+    char    bred_status[144];
     bred_status[0] = '\0';
     KASSERT(compile_and_run_bred_el0(bred_arg_x0, &bred_boot_ret, bred_status, sizeof(bred_status)),
             "M10 Bred live -> NIR -> EL0 compile/run failed!");
@@ -1392,23 +1628,15 @@ void nomos_kmain(void) {
         bred_btn_labels[b] = BRED_BTN_LBL_BUF[b];
     }
 
-    nomos_ui_begin(&g_bred_ui, "Bred Live NIR IDE - ^TextBuffer (Drag Any Titlebar!)", 96, 686, 1440, 882);
+    int32_t br_x = 0, br_y = 0, br_w = 700 * desk_scale, br_h = 400 * desk_scale;
+    (void)nomos_compositor_get_window_rect(&g_compositor, bred_win_slot, &br_x, &br_y, &br_w, &br_h, NULL);
+    int32_t init_ed_h = (br_h - 120 * desk_scale) > (56 * desk_scale) ? (br_h - 120 * desk_scale) : (56 * desk_scale);
+    nomos_ui_begin(&g_bred_ui, "Bred Live NIR IDE - ^TextBuffer -> EL0", br_x, br_y, br_w, br_h);
     (void)nomos_ui_button_row(&g_bred_ui, 4U, bred_btn_ids, bred_btn_labels, NULL);
     (void)nomos_ui_slider(&g_bred_ui, ":b-arg", "EL0 Arg x0", &bred_arg_x0, 0, 40);
-    (void)nomos_ui_text_editor_ex(&g_bred_ui, ":editor", nomos_cap_slot(bred_buf_r_comp), 636, NULL, NULL);
+    (void)nomos_ui_text_editor_ex(&g_bred_ui, ":editor", nomos_cap_slot(bred_buf_r_comp), init_ed_h, NULL, NULL);
     nomos_ui_label(&g_bred_ui, ":b-stat", bred_status, 0xFF4C8DFFU);
     KASSERT(nomos_ui_end(&g_bred_ui, NULL) == NOMOS_OK, "bred ui end");
-
-    /* Seed initial nsh window frame */
-    term_println("Nomos Lisp-1 Shell (nsh) - Drag Any Window Titlebar | Click Window to Focus");
-    term_println("  run-el0 'fib-c23 12  |  run-el0 'persist-cube 9  |  save-store  |  query-tag 'Package");
-    term_println("--------------------------------------------------------------------------------");
-    if (recovered_from_disk) {
-        term_println("[boot] M11 Cross-Reboot Recovery: BLAKE3-verified store & Bred buffer from virtio-blk!");
-    } else {
-        term_println("[boot] M11 Checkpoint: formatted & persisted BLAKE3 store to virtio-blk!");
-    }
-    term_println("[boot] M9/M10 Bred ^TextBuffer + Vector Font + EL0 (ASID=2) Active!");
 
     static const char NSH_BTN_ID_BUF[5][12]  = {":q-ps", ":q-fib", ":q-save", ":q-pkgs", ":q-clear"};
     static const char NSH_BTN_LBL_BUF[5][14] = {"ps", "fib-c23 12", "save-store", "packages", "clear"};
@@ -1418,37 +1646,14 @@ void nomos_kmain(void) {
         nsh_btn_ids[b]    = NSH_BTN_ID_BUF[b];
         nsh_btn_labels[b] = NSH_BTN_LBL_BUF[b];
     }
-    nomos_ui_begin(&g_nsh_ui, "Nomos Shell (nsh) - Lisp-1 DRON REPL", 28, 76, 1380, 680);
-    (void)nomos_ui_button_row(&g_nsh_ui, 5U, nsh_btn_ids, nsh_btn_labels, NULL);
-    for (uint32_t i = 0U; i < g_term_line_count; ++i) {
-        nomos_ui_label(&g_nsh_ui, ":ln", g_term_lines[i], 0U);
-    }
-    nomos_ui_label(&g_nsh_ui, ":prompt", "nsh> _", 0xFF4C8DFFU);
+    render_nsh_ui_frame(nsh_win_slot, nsh_btn_ids, nsh_btn_labels, NULL, "", 0U, true, 0xFF4C8DFFU);
     KASSERT(nomos_ui_end(&g_nsh_ui, NULL) == NOMOS_OK, "nsh ui end");
-    (void)nsh_win_slot;
-    (void)nomos_compositor_bring_to_front(&g_compositor, bred_win_slot);
-
-    /* M7: Initialize any attached VirtIO-Input (keyboard / tablet / mouse) HID devices */
-    uint32_t active_inputs = 0U;
-    for (uint32_t i = 0U; i < input_dev_count; ++i) {
-        nomos_cap_t in_dma_cap = NOMOS_CAP_INVALID;
-        void*       in_dma_mem = NULL;
-        if (nomos_sys_arena_create(&g_kernel, drv_pid, &in_dma_cap, &in_dma_mem) == NOMOS_OK &&
-            nomos_virtio_input_init(
-                &g_input_devs[active_inputs], input_mmios[i], input_vers[i], in_dma_mem, aot_notify)) {
-            active_inputs++;
-        }
-    }
-
-    /* Use full 2560x1600 Retina scanout for interactive GUI; fast 640x400 scanout in headless CI */
-    uint32_t scan_w = (active_inputs > 0U) ? NOMOS_DESKTOP_W : 640U;
-    uint32_t scan_h = (active_inputs > 0U) ? NOMOS_DESKTOP_H : 400U;
-    nomos_hid_init(&g_hid, (int32_t)scan_w, (int32_t)scan_h);
+    (void)nomos_compositor_bring_to_front(&g_compositor, nsh_win_slot);
 
     uint32_t drawn_widgets = 0U;
     KASSERT(nomos_compositor_render_desktop(&g_compositor,
                                             NOMOS_THEME_MIDNIGHT,
-                                            "NOMOS v0.4  |  aarch64 EL0 ASID Isolation + W^X + DRON v2",
+                                            "NOMOS v0.6",
                                             "Procs: 7  |  60 Hz  |  EL0 + AI Bus: Ready",
                                             g_hid.cursor_x,
                                             g_hid.cursor_y,
@@ -1557,13 +1762,24 @@ void nomos_kmain(void) {
         char kch       = '\0';
         bool bred_edit = false;
         while (nomos_hid_pop_char(&g_hid, &kch)) {
+            uint8_t uk = (uint8_t)kch;
+            /* Global Workspace (`F1..F4` / `Ctrl+1..4`) & Tiling/Float (`F5` / `Ctrl+\`) Hotkeys */
+            if (uk >= NOMOS_HID_KEY_WS1 && uk <= NOMOS_HID_KEY_WS4) {
+                (void)nomos_compositor_switch_workspace(&g_compositor, (uint32_t)(uk - NOMOS_HID_KEY_WS1));
+                continue;
+            }
+            if (uk == NOMOS_HID_KEY_WM_TOGGLE) {
+                nomos_compositor_toggle_wm_mode(&g_compositor);
+                continue;
+            }
+
             if (g_compositor.focused_slot == bred_win_slot) {
                 if (nomos_bred_handle_key(&g_bred, kch)) {
                     bred_edit = true;
                 }
                 continue;
             }
-            if (kch == '\b' || (uint8_t)kch == NOMOS_HID_KEY_DEL_FWD) {
+            if (kch == '\b' || uk == NOMOS_HID_KEY_DEL_FWD) {
                 if (g_cmd_len > 0U) {
                     g_cmd_len--;
                     g_cmd_buf[g_cmd_len] = '\0';
@@ -1587,7 +1803,7 @@ void nomos_kmain(void) {
                 g_cmd_len    = 0U;
                 g_cmd_buf[0] = '\0';
                 uart_puts("nsh> ");
-            } else if ((uint8_t)kch >= 0x20U && (uint8_t)kch <= 0x7EU && g_cmd_len + 1U < sizeof(g_cmd_buf)) {
+            } else if (uk >= 0x20U && uk <= 0x7EU && g_cmd_len + 1U < sizeof(g_cmd_buf)) {
                 g_cmd_buf[g_cmd_len++] = kch;
                 g_cmd_buf[g_cmd_len]   = '\0';
                 uart_putc(kch);
@@ -1607,16 +1823,23 @@ void nomos_kmain(void) {
         next_frame_due = now + frame_ticks;
         frame_counter++;
 
-        /* 1. Immediate-mode tick for Window 1: `Nomos Shell (nsh)` (2x Retina scale) */
+        /* 1. Immediate-mode tick for Window 1: `Nomos Shell (nsh)` (dynamic reflow + strict clipping) */
         nomos_ui_theme_t th          = nomos_ui_get_theme(active_theme);
         int32_t          nsh_btn_idx = -1;
-        nomos_ui_begin(&g_nsh_ui, "Nomos Shell (nsh) - Lisp-1 DRON REPL", 28, 76, 1380, 680);
-        if (nomos_ui_button_row(&g_nsh_ui, 5U, nsh_btn_ids, nsh_btn_labels, &nsh_btn_idx)) {
+        render_nsh_ui_frame(nsh_win_slot,
+                            nsh_btn_ids,
+                            nsh_btn_labels,
+                            &nsh_btn_idx,
+                            g_cmd_buf,
+                            g_cmd_len,
+                            ((frame_counter / 20U) & 1U) == 0U,
+                            th.accent);
+        if (nsh_btn_idx >= 0) {
             const char* quick_cmd = NULL;
             if (nsh_btn_idx == 0) {
                 quick_cmd = "ps";
             } else if (nsh_btn_idx == 1) {
-                quick_cmd = "run-el0 'fib-c23 12";
+                quick_cmd = "fib-c23 12";
             } else if (nsh_btn_idx == 2) {
                 quick_cmd = "save-store";
             } else if (nsh_btn_idx == 3) {
@@ -1639,32 +1862,23 @@ void nomos_kmain(void) {
                                              sizeof(agent_status));
             }
         }
-
-        for (uint32_t i = 0U; i < g_term_line_count; ++i) {
-            uint32_t line_fg = (g_term_lines[i][0] == '=' && g_term_lines[i][1] == '>') ? th.accent : 0U;
-            nomos_ui_label(&g_nsh_ui, ":ln", g_term_lines[i], line_fg);
-        }
-
-        char        prompt_line[104];
-        const char* visible_cmd = g_cmd_buf;
-        if (g_cmd_len > 82U) {
-            visible_cmd = g_cmd_buf + (g_cmd_len - 82U);
-        }
-        prompt_line[0] = '\0';
-        k_append_str(prompt_line, sizeof(prompt_line), "nsh> ");
-        k_append_str(prompt_line, sizeof(prompt_line), visible_cmd);
-        if (((frame_counter / 20U) & 1U) == 0U) {
-            k_append_str(prompt_line, sizeof(prompt_line), "_");
-        }
-        g_nsh_ui.layout_cursor_y = 76 + 680 - 52;
-        nomos_ui_label(&g_nsh_ui, ":prompt", prompt_line, th.accent);
         (void)nomos_ui_end(&g_nsh_ui, NULL);
 
-        /* 2. Immediate-mode tick for Window 3: `Bred Live NIR IDE` (2x Retina scale) */
+        /* 2. Immediate-mode tick for Window 3: `Bred Live NIR IDE` (dynamic height & visible_rows reflow) */
         int32_t  bred_btn_idx = -1;
         uint32_t clk_ln       = 0U;
         uint32_t clk_col      = 0U;
-        nomos_ui_begin(&g_bred_ui, "Bred Live NIR IDE - ^TextBuffer (Drag Any Titlebar!)", 96, 686, 1440, 882);
+        int32_t  bx = 96, by = 686, bw = 1440, bh = 882;
+        (void)nomos_compositor_get_window_rect(&g_compositor, bred_win_slot, &bx, &by, &bw, &bh, NULL);
+        int32_t  ed_h     = (bh - 120 * desk_scale) > (56 * desk_scale) ? (bh - 120 * desk_scale) : (56 * desk_scale);
+        uint32_t ed_vrows = (uint32_t)((ed_h - 10 * desk_scale) / (19 * desk_scale));
+        ed_vrows          = ed_vrows > 2U ? ed_vrows : 2U;
+        if (g_bred.visible_rows != ed_vrows) {
+            g_bred.visible_rows = ed_vrows;
+            (void)nomos_bred_publish_slot(&g_bred, &g_kernel, bred_pid, bred_buf_w, NULL);
+        }
+
+        nomos_ui_begin(&g_bred_ui, "Bred Live NIR IDE - ^TextBuffer -> EL0", bx, by, bw, bh);
         if (nomos_ui_button_row(&g_bred_ui, 4U, bred_btn_ids, bred_btn_labels, &bred_btn_idx)) {
             if (bred_btn_idx == 0) {
                 if (compile_and_run_bred_el0(bred_arg_x0, NULL, bred_status, sizeof(bred_status))) {
@@ -1675,12 +1889,12 @@ void nomos_kmain(void) {
                 }
             } else if (bred_btn_idx == 1) {
                 nomos_bred_init(&g_bred, "bred_live.c", NOMOS_BRED_LANG_C23);
-                g_bred.visible_rows = 16U;
+                g_bred.visible_rows = ed_vrows;
                 nomos_bred_set_text(&g_bred, BRED_C23_TEMPLATE);
                 (void)nomos_bred_publish_slot(&g_bred, &g_kernel, bred_pid, bred_buf_w, NULL);
             } else if (bred_btn_idx == 2) {
                 nomos_bred_init(&g_bred, "bred_live.scm", NOMOS_BRED_LANG_SCHEME);
-                g_bred.visible_rows = 16U;
+                g_bred.visible_rows = ed_vrows;
                 nomos_bred_set_text(&g_bred, BRED_SCM_TEMPLATE);
                 (void)nomos_bred_publish_slot(&g_bred, &g_kernel, bred_pid, bred_buf_w, NULL);
             } else if (bred_btn_idx == 3) {
@@ -1690,14 +1904,14 @@ void nomos_kmain(void) {
             }
         }
         (void)nomos_ui_slider(&g_bred_ui, ":b-arg", "EL0 Arg x0", &bred_arg_x0, 0, 40);
-        if (nomos_ui_text_editor_ex(&g_bred_ui, ":editor", nomos_cap_slot(bred_buf_r_comp), 636, &clk_ln, &clk_col)) {
+        if (nomos_ui_text_editor_ex(&g_bred_ui, ":editor", nomos_cap_slot(bred_buf_r_comp), ed_h, &clk_ln, &clk_col)) {
             nomos_bred_set_cursor(&g_bred, clk_ln, clk_col);
             (void)nomos_bred_publish_slot(&g_bred, &g_kernel, bred_pid, bred_buf_w, NULL);
         }
         nomos_ui_label(&g_bred_ui, ":b-stat", bred_status, th.accent);
         (void)nomos_ui_end(&g_bred_ui, NULL);
 
-        /* 2. Immediate-mode tick for Window 2: `Signal Studio + EL0 Supervisor` (2x Retina scale) */
+        /* 3. Immediate-mode tick for Window 2: `Signal Studio + EL0 Supervisor` (dynamic width/height reflow) */
         char el0_badge[80];
         el0_badge[0] = '\0';
         k_append_str(el0_badge, sizeof(el0_badge), "EL0 ASID=1 Contained Faults: ");
@@ -1710,9 +1924,25 @@ void nomos_kmain(void) {
         k_append_str(irq_badge, sizeof(irq_badge), " Timer IRQs (250 Hz): ");
         k_append_i64(irq_badge, sizeof(irq_badge), (int64_t)g_timer_irq_count);
 
-        nomos_ui_begin(&g_studio_ui, "Signal Studio + EL0 Supervisor", 1580, 76, 952, 1492);
-        (void)nomos_ui_canvas_spirv(
-            &g_studio_ui, ":viz", 920, 260, SPIRV_STUDIO_SPECTRUM, sizeof(SPIRV_STUDIO_SPECTRUM) / 4U, 0xFF15243BU);
+        int32_t sx = 1580, sy = 76, sw = 952, sh_px = 1492;
+        (void)nomos_compositor_get_window_rect(&g_compositor, studio_win_slot, &sx, &sy, &sw, &sh_px, NULL);
+        int32_t canvas_w = (sw > 32 * desk_scale) ? (sw - 16 * desk_scale) : (32 * desk_scale);
+        int32_t canvas_h = sh_px - 364 * desk_scale;
+        if (canvas_h > 150 * desk_scale) {
+            canvas_h = 150 * desk_scale;
+        }
+        if (canvas_h < 44 * desk_scale) {
+            canvas_h = 44 * desk_scale;
+        }
+
+        nomos_ui_begin(&g_studio_ui, "Signal Studio + EL0 Supervisor", sx, sy, sw, sh_px);
+        (void)nomos_ui_canvas_spirv(&g_studio_ui,
+                                    ":viz",
+                                    canvas_w,
+                                    canvas_h,
+                                    SPIRV_STUDIO_SPECTRUM,
+                                    sizeof(SPIRV_STUDIO_SPECTRUM) / 4U,
+                                    0xFF15243BU);
         (void)nomos_ui_slider(&g_studio_ui, ":gain", "Gain (dB)", &gain_db, -60, 6);
         (void)nomos_ui_slider(&g_studio_ui, ":cutoff", "Cutoff (Hz)", &cutoff_hz, 200, 8000);
         nomos_ui_label(&g_studio_ui, ":st-oid", store_badge, 0U);
@@ -1772,7 +2002,7 @@ void nomos_kmain(void) {
         uint32_t anim_phase = frame_counter + (uint32_t)(gain_db + 60);
         (void)nomos_compositor_render_desktop(&g_compositor,
                                               active_theme,
-                                              "NOMOS v0.5  |  Persistent BLAKE3 Store + Bred IDE + EL0 ASID",
+                                              "NOMOS v0.6",
                                               right_bar,
                                               g_hid.cursor_x,
                                               g_hid.cursor_y,

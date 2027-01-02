@@ -151,7 +151,7 @@ static nsh_ref_t mk_tagged(nomos_nsh_t* sh, const char* tag, size_t tag_len, nsh
 }
 
 static void bind_global(nomos_nsh_t* sh, const char* name, size_t len, nsh_ref_t val) {
-    size_t clen = len < 23U ? len : 23U;
+    size_t clen = len < 31U ? len : 31U;
     for (uint32_t i = 0U; i < NSH_MAX_ENV_VARS; ++i) {
         if (sh->globals[i].used && sh_memeq(sh->globals[i].name, sh_strlen(sh->globals[i].name), name, clen)) {
             sh->globals[i].val = val;
@@ -165,6 +165,71 @@ static void bind_global(nomos_nsh_t* sh, const char* name, size_t len, nsh_ref_t
             sh->globals[i].name[clen] = '\0';
             sh->globals[i].val        = val;
             return;
+        }
+    }
+}
+
+void nomos_nsh_bind_package(nomos_nsh_t* sh, const char* pkg_name, uint8_t user_arity) {
+    if (sh == NULL || pkg_name == NULL || pkg_name[0] == '\0') {
+        return;
+    }
+    size_t nlen = sh_strlen(pkg_name);
+    if (nlen > 31U) {
+        nlen = 31U;
+    }
+    /* Never shadow special forms or built-in shell primitives */
+    if (sh_streq_lit(pkg_name, nlen, "quote") || sh_streq_lit(pkg_name, nlen, "values") ||
+        sh_streq_lit(pkg_name, nlen, "def") || sh_streq_lit(pkg_name, nlen, "if") ||
+        sh_streq_lit(pkg_name, nlen, "fn") || sh_streq_lit(pkg_name, nlen, "nil")) {
+        return;
+    }
+    for (uint32_t i = 0U; i < NSH_MAX_ENV_VARS; ++i) {
+        if (sh->globals[i].used && sh_memeq(sh->globals[i].name, sh_strlen(sh->globals[i].name), pkg_name, nlen)) {
+            if (sh->nodes[sh->globals[i].val].kind == (uint8_t)NSH_VAL_BUILTIN) {
+                return;
+            }
+            break;
+        }
+    }
+    nsh_ref_t r = alloc_node(sh, NSH_VAL_PKG_PROC);
+    if (r == NSH_NIL_REF) {
+        return;
+    }
+    uint32_t off = 0U;
+    if (!alloc_str(sh, pkg_name, nlen, &off)) {
+        return;
+    }
+    sh->nodes[r].min_arity = user_arity;
+    sh->nodes[r].str_off   = off;
+    sh->nodes[r].str_len   = (uint16_t)nlen;
+    bind_global(sh, pkg_name, nlen, r);
+}
+
+void nomos_nsh_sync_store_packages(nomos_nsh_t* sh) {
+    if (sh == NULL || sh->store == NULL) {
+        return;
+    }
+    nomos_dl_query_t q;
+    sh_zero(&q, sizeof(q));
+    q.clause_count  = 1U;
+    q.clauses[0].op = NOMOS_DL_TAG_EQ;
+    sh_copy(q.clauses[0].str_val, "Package", 8U);
+
+    const void* arenas[32];
+    uint32_t    count = 0U;
+    if (nomos_store_query(sh->store, &sh->active_root_cap, 1U, &q, NULL, arenas, 32U, &count) != NOMOS_OK) {
+        return;
+    }
+    uint32_t n = count < 32U ? count : 32U;
+    for (uint32_t i = 0U; i < n; ++i) {
+        nir_module_t mod;
+        char         pkg_name[32];
+        pkg_name[0] = '\0';
+        if (nomos_package_extract_nir(arenas[i], NDRON_ARENA_QUANTUM, &mod, pkg_name, sizeof(pkg_name)) == NOMOS_OK &&
+            pkg_name[0] != '\0' && (mod.flags & NIR_MOD_DRIVER) == 0U) {
+            bool    inject_ptr = (mod.param_count >= 1U && mod.param_types[0] == (uint8_t)NIR_TY_PTR);
+            uint8_t user_arity = (uint8_t)(inject_ptr ? (mod.param_count - 1U) : mod.param_count);
+            nomos_nsh_bind_package(sh, pkg_name, user_arity);
         }
     }
 }
@@ -316,6 +381,9 @@ void nomos_nsh_init(nomos_nsh_t*     sh,
     reg_builtin(sh, "run-el0", BI_RUN_EL0, 1U);
     reg_builtin(sh, "run-pkg", BI_RUN_EL0, 1U);
     reg_builtin(sh, "save-store", BI_SAVE_STORE, 0U);
+
+    /* Automatically expose any `.nir` `^Package`s already present in `stored` as direct commands! */
+    nomos_nsh_sync_store_packages(sh);
 }
 
 /* ---------------- Reader (S-expressions, 'quote, {:maps}, ^Tags) ---------------- */
@@ -647,6 +715,68 @@ static nsh_ref_t dron_to_nsh_val(nomos_nsh_t* sh, const void* arena, const ndron
 
 static nsh_status_t eval_ast(nomos_nsh_t* sh, const local_frame_t* env, nsh_ref_t expr, nsh_ref_t* out);
 
+static nsh_status_t run_package_by_name(nomos_nsh_t*     sh,
+                                        const char*      pkg_name,
+                                        size_t           pn_len,
+                                        const nsh_ref_t* user_args,
+                                        uint32_t         user_argc,
+                                        nsh_ref_t*       out) {
+    if (sh == NULL || sh->store == NULL || sh->exec_nir_fn == NULL || pkg_name == NULL || pn_len == 0U) {
+        return NSH_ERR_EXEC;
+    }
+    nomos_dl_query_t q;
+    sh_zero(&q, sizeof(q));
+    q.clause_count  = 2U;
+    q.clauses[0].op = NOMOS_DL_TAG_EQ;
+    sh_copy(q.clauses[0].str_val, "Package", 8U);
+    q.clauses[1].op = NOMOS_DL_STR_EQ;
+    sh_copy(q.clauses[1].key, "name", 5U);
+    size_t clen = pn_len < 31U ? pn_len : 31U;
+    sh_copy(q.clauses[1].str_val, pkg_name, clen);
+    q.clauses[1].str_val[clen] = '\0';
+
+    const void* arenas[32];
+    uint32_t    count = 0U;
+    if (nomos_store_query(sh->store, &sh->active_root_cap, 1U, &q, NULL, arenas, 32U, &count) != NOMOS_OK ||
+        count == 0U) {
+        return NSH_ERR_UNBOUND;
+    }
+    uint32_t     latest_idx = (count <= 32U ? count : 32U) - 1U;
+    nir_module_t mod;
+    if (nomos_package_extract_nir(arenas[latest_idx], NDRON_ARENA_QUANTUM, &mod, NULL, 0U) != NOMOS_OK) {
+        return NSH_ERR_EXEC;
+    }
+    if ((mod.flags & NIR_MOD_DRIVER) != 0U ||
+        (mod.ret_type != (uint8_t)NIR_TY_I64 && mod.ret_type != (uint8_t)NIR_TY_VOID)) {
+        return NSH_ERR_TYPE;
+    }
+
+    bool     inject_ptr = (mod.param_count >= 1U && mod.param_types[0] == (uint8_t)NIR_TY_PTR);
+    uint32_t need_i64   = inject_ptr ? ((uint32_t)mod.param_count - 1U) : (uint32_t)mod.param_count;
+    if (user_argc != need_i64 || user_argc > 3U) {
+        return NSH_ERR_ARITY;
+    }
+    for (uint8_t p = inject_ptr ? 1U : 0U; p < mod.param_count; ++p) {
+        if (mod.param_types[p] != (uint8_t)NIR_TY_I64) {
+            return NSH_ERR_TYPE;
+        }
+    }
+    int64_t iargs[3] = {0, 0, 0};
+    for (uint32_t i = 0U; i < user_argc; ++i) {
+        if (sh->nodes[user_args[i]].kind != (uint8_t)NSH_VAL_INT) {
+            return NSH_ERR_TYPE;
+        }
+        iargs[i] = sh->nodes[user_args[i]].i64;
+    }
+
+    int64_t ret_val = 0;
+    if (!sh->exec_nir_fn(sh->exec_nir_ctx, &mod, inject_ptr, iargs, user_argc, &ret_val)) {
+        return NSH_ERR_EXEC;
+    }
+    *out = mk_int(sh, ret_val);
+    return NSH_OK;
+}
+
 static nsh_status_t
 apply_callable(nomos_nsh_t* sh, nsh_ref_t fn_val, const nsh_ref_t* args, uint32_t argc, nsh_ref_t* out) {
     uint8_t fk = sh->nodes[fn_val].kind;
@@ -658,6 +788,11 @@ apply_callable(nomos_nsh_t* sh, nsh_ref_t fn_val, const nsh_ref_t* args, uint32_
         }
         *out = map_lookup_kw(sh, args[0], sh->str_pool + sh->nodes[fn_val].str_off, sh->nodes[fn_val].str_len);
         return NSH_OK;
+    }
+
+    if (fk == (uint8_t)NSH_VAL_PKG_PROC) {
+        return run_package_by_name(
+            sh, sh->str_pool + sh->nodes[fn_val].str_off, sh->nodes[fn_val].str_len, args, argc, out);
     }
 
     if (fk == (uint8_t)NSH_VAL_CLOSURE) {
@@ -964,6 +1099,9 @@ apply_callable(nomos_nsh_t* sh, nsh_ref_t fn_val, const nsh_ref_t* args, uint32_
         if (nomos_store_attach_to_root(sh->store, sh->shell_pid, sh->active_root_cap, &pkg_oid) != NOMOS_OK) {
             return NSH_ERR_OOM;
         }
+        bool    inject_ptr = (mod.param_count >= 1U && mod.param_types[0] == (uint8_t)NIR_TY_PTR);
+        uint8_t user_arity = (uint8_t)(inject_ptr ? (mod.param_count - 1U) : mod.param_count);
+        nomos_nsh_bind_package(sh, pkg_name, user_arity);
 
         char oid_hex[65];
         nomos_blake3_hex(pkg_oid.bytes, oid_hex);
@@ -993,59 +1131,8 @@ apply_callable(nomos_nsh_t* sh, nsh_ref_t fn_val, const nsh_ref_t* args, uint32_
         if (nk != (uint8_t)NSH_VAL_SYM && nk != (uint8_t)NSH_VAL_STR) {
             return NSH_ERR_TYPE;
         }
-
-        nomos_dl_query_t q;
-        sh_zero(&q, sizeof(q));
-        q.clause_count  = 2U;
-        q.clauses[0].op = NOMOS_DL_TAG_EQ;
-        sh_copy(q.clauses[0].str_val, "Package", 8U);
-        q.clauses[1].op = NOMOS_DL_STR_EQ;
-        sh_copy(q.clauses[1].key, "name", 5U);
-        size_t pn_len = sh->nodes[args[0]].str_len < 31U ? sh->nodes[args[0]].str_len : 31U;
-        sh_copy(q.clauses[1].str_val, sh->str_pool + sh->nodes[args[0]].str_off, pn_len);
-        q.clauses[1].str_val[pn_len] = '\0';
-
-        const void* arenas[16];
-        uint32_t    count = 0U;
-        if (nomos_store_query(sh->store, &sh->active_root_cap, 1U, &q, NULL, arenas, 16U, &count) != NOMOS_OK ||
-            count == 0U) {
-            return NSH_ERR_UNBOUND;
-        }
-        uint32_t     latest_idx = (count <= 16U ? count : 16U) - 1U;
-        nir_module_t mod;
-        if (nomos_package_extract_nir(arenas[latest_idx], NDRON_ARENA_QUANTUM, &mod, NULL, 0U) != NOMOS_OK) {
-            return NSH_ERR_EXEC;
-        }
-        if ((mod.flags & NIR_MOD_DRIVER) != 0U ||
-            (mod.ret_type != (uint8_t)NIR_TY_I64 && mod.ret_type != (uint8_t)NIR_TY_VOID)) {
-            return NSH_ERR_TYPE;
-        }
-
-        uint32_t user_argc  = argc - 1U;
-        bool     inject_ptr = (mod.param_count >= 1U && mod.param_types[0] == (uint8_t)NIR_TY_PTR);
-        uint32_t need_i64   = inject_ptr ? ((uint32_t)mod.param_count - 1U) : (uint32_t)mod.param_count;
-        if (user_argc != need_i64 || user_argc > 3U) {
-            return NSH_ERR_ARITY;
-        }
-        for (uint8_t p = inject_ptr ? 1U : 0U; p < mod.param_count; ++p) {
-            if (mod.param_types[p] != (uint8_t)NIR_TY_I64) {
-                return NSH_ERR_TYPE;
-            }
-        }
-        int64_t iargs[3] = {0, 0, 0};
-        for (uint32_t i = 0U; i < user_argc; ++i) {
-            if (sh->nodes[args[1U + i]].kind != (uint8_t)NSH_VAL_INT) {
-                return NSH_ERR_TYPE;
-            }
-            iargs[i] = sh->nodes[args[1U + i]].i64;
-        }
-
-        int64_t ret_val = 0;
-        if (!sh->exec_nir_fn(sh->exec_nir_ctx, &mod, inject_ptr, iargs, user_argc, &ret_val)) {
-            return NSH_ERR_EXEC;
-        }
-        *out = mk_int(sh, ret_val);
-        return NSH_OK;
+        return run_package_by_name(
+            sh, sh->str_pool + sh->nodes[args[0]].str_off, sh->nodes[args[0]].str_len, args + 1U, argc - 1U, out);
     }
     case BI_SAVE_STORE: {
         if (argc != 0U) {
@@ -1074,7 +1161,8 @@ static nsh_status_t eval_ast(nomos_nsh_t* sh, const local_frame_t* env, nsh_ref_
     }
     uint8_t k = sh->nodes[expr].kind;
     if (k == (uint8_t)NSH_VAL_BOOL || k == (uint8_t)NSH_VAL_INT || k == (uint8_t)NSH_VAL_STR ||
-        k == (uint8_t)NSH_VAL_KW || k == (uint8_t)NSH_VAL_BUILTIN || k == (uint8_t)NSH_VAL_CLOSURE) {
+        k == (uint8_t)NSH_VAL_KW || k == (uint8_t)NSH_VAL_BUILTIN || k == (uint8_t)NSH_VAL_CLOSURE ||
+        k == (uint8_t)NSH_VAL_PKG_PROC) {
         *out = expr;
         return NSH_OK;
     }
@@ -1219,7 +1307,7 @@ static nsh_status_t eval_ast(nomos_nsh_t* sh, const local_frame_t* env, nsh_ref_
 }
 
 static bool is_zero_arg_callable(const nomos_nsh_t* sh, nsh_ref_t v) {
-    if (sh->nodes[v].kind == (uint8_t)NSH_VAL_BUILTIN) {
+    if (sh->nodes[v].kind == (uint8_t)NSH_VAL_BUILTIN || sh->nodes[v].kind == (uint8_t)NSH_VAL_PKG_PROC) {
         return sh->nodes[v].min_arity == 0U;
     }
     if (sh->nodes[v].kind == (uint8_t)NSH_VAL_CLOSURE) {
@@ -1492,6 +1580,8 @@ static bool fmt_rec(const nomos_nsh_t* sh, nsh_ref_t r, nsh_fmt_t* f) {
         return nf_puts(f, "<proc:", 6U) && nf_puts(f, sh->str_pool + nd->str_off, nd->str_len) && nf_putc(f, '>');
     case NSH_VAL_CLOSURE:
         return nf_puts(f, "<fn>", 4U);
+    case NSH_VAL_PKG_PROC:
+        return nf_puts(f, "<pkg:", 5U) && nf_puts(f, sh->str_pool + nd->str_off, nd->str_len) && nf_putc(f, '>');
     case NSH_VAL_TAGGED:
         return nf_putc(f, '^') && nf_puts(f, sh->str_pool + nd->str_off, nd->str_len) && nf_putc(f, ' ') &&
                fmt_rec(sh, nd->car, f);

@@ -159,6 +159,11 @@ typedef struct nomos_virtio_input_dev {
 #define NOMOS_HID_KEY_RIGHT 0x14
 #define NOMOS_HID_KEY_HOME 0x15
 #define NOMOS_HID_KEY_END 0x16
+#define NOMOS_HID_KEY_WM_TOGGLE 0x1B
+#define NOMOS_HID_KEY_WS1 0x1C
+#define NOMOS_HID_KEY_WS2 0x1D
+#define NOMOS_HID_KEY_WS3 0x1E
+#define NOMOS_HID_KEY_WS4 0x1F
 #define NOMOS_HID_KEY_DEL_FWD 0x7F
 
 typedef struct nomos_hid_state {

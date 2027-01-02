@@ -20,10 +20,10 @@ extern "C" {
  * arenas indexed by tag and keyword attributes and gated strictly by Root reachability.
  */
 
-#define NOMOS_STORE_MAX_OBJECTS 32U
+#define NOMOS_STORE_MAX_OBJECTS 48U
 #define NOMOS_STORE_MAX_ROOTS 16U
-#define NOMOS_STORE_MAX_FACTS 256U
-#define NOMOS_STORE_MAX_REFS_PER_OBJ 8U
+#define NOMOS_STORE_MAX_FACTS 384U
+#define NOMOS_STORE_MAX_REFS_PER_OBJ 24U
 #define NOMOS_DATALOG_MAX_CLAUSES 8U
 
 typedef struct nomos_oid {
@@ -151,6 +151,12 @@ nomos_status_t nomos_store_spawn_package(nomos_store_t*     s,
                                          const nomos_oid_t* pkg_oid,
                                          uint32_t*          spawned_pid_out,
                                          uint32_t*          verified_dep_count_out);
+
+/* Transactionally links `child_oid` into a `^Catalog` DAG rooted at `rw_root_cap` via CAS */
+nomos_status_t nomos_store_attach_to_root(nomos_store_t*     s,
+                                          uint32_t           caller_pid,
+                                          nomos_root_cap_t   rw_root_cap,
+                                          const nomos_oid_t* child_oid);
 
 bool nomos_oid_equal(const nomos_oid_t* a, const nomos_oid_t* b);
 

@@ -56,3 +56,10 @@ cc_test(
     copts = NOMOS_COPTS,
     deps = ["//:nomos"],
 )
+
+cc_test(
+    name = "lang_nir_test",
+    srcs = ["lang_nir.test.c"],
+    copts = NOMOS_COPTS,
+    deps = ["//:nomos"],
+)

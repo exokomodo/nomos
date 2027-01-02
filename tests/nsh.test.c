@@ -11,12 +11,12 @@
         }                                                                            \
     } while (0)
 
-static uint8_t g_m4_slabs[16U * NDRON_ARENA_QUANTUM] __attribute__((aligned(NDRON_ARENA_QUANTUM)));
+static uint8_t g_m4_slabs[32U * NDRON_ARENA_QUANTUM] __attribute__((aligned(NDRON_ARENA_QUANTUM)));
 
 int main(void) {
     nomos_kernel_t k;
     uint32_t       init_pid = 0U;
-    CHECK(nomos_kernel_init(&k, g_m4_slabs, 16U, &init_pid) == NOMOS_OK);
+    CHECK(nomos_kernel_init(&k, g_m4_slabs, 32U, &init_pid) == NOMOS_OK);
 
     uint32_t store_pid = 0U;
     uint32_t comp_pid  = 0U;
@@ -89,6 +89,35 @@ int main(void) {
     CHECK(nomos_nsh_format(&sh, rv, out, sizeof(out), NULL) == NSH_OK);
     CHECK(strcmp(out, "\"Nomos Shell\"") == 0);
 
-    printf("All M4 nsh paren-optional Lisp-1 shell and typed DRON pipeline tests passed.\n");
+    /* 5. M9: Compile C23 & R7RS Scheme into `.nir` `^Package`s in `stored` and execute + pipe! */
+    CHECK(nomos_nsh_eval_line(&sh,
+                              "compile-c 'fib-c23 \"long fib(long n) { long a = 0; long b = 1; "
+                              "for (long i = 0; i < n; i++) { long t = a + b; a = b; b = t; } return a; }\"",
+                              &rv) == NSH_OK);
+    CHECK(nomos_nsh_eval_line(&sh, "run-el0 'fib-c23 12 | add 6", &rv) == NSH_OK);
+    CHECK(nomos_nsh_as_int(&sh, rv) == 150);
+
+    /* Manual-memory C23 package indexing its 16 KB process scratch Arena (`long* mem`) */
+    CHECK(nomos_nsh_eval_line(&sh,
+                              "compile-c 'sum-sq \"long sum_sq(long* mem, long n) { "
+                              "for (long i = 0; i < n; i++) { mem[i] = (i + 1) * (i + 1); } "
+                              "long s = 0; for (long i = 0; i < n; i++) { s += mem[i]; } return s; }\"",
+                              &rv) == NSH_OK);
+    CHECK(nomos_nsh_eval_line(&sh, "run-el0 'sum-sq 10", &rv) == NSH_OK);
+    CHECK(nomos_nsh_as_int(&sh, rv) == 385);
+
+    /* R7RS Scheme named-let zero-GC tail loop compiled to `.nir` and piped! */
+    CHECK(nomos_nsh_eval_line(&sh,
+                              "compile-scm 'tri-scm \"(define (tri n) (let loop ((i 1) (acc 0)) "
+                              "(if (> i n) acc (loop (+ i 1) (+ acc i)))))\"",
+                              &rv) == NSH_OK);
+    CHECK(nomos_nsh_eval_line(&sh, "100 | run-el0 'tri-scm", &rv) == NSH_OK);
+    CHECK(nomos_nsh_as_int(&sh, rv) == 5050);
+
+    /* Verify compiled `^Package`s are Datalog-indexed in `stored` under `active_root_cap` */
+    CHECK(nomos_nsh_eval_line(&sh, "query-tag 'Package | count", &rv) == NSH_OK);
+    CHECK(nomos_nsh_as_int(&sh, rv) == 3);
+
+    printf("All M4/M9 nsh Lisp-1 shell, C23/Scheme -> NIR compiler, and pipeline tests passed.\n");
     return 0;
 }

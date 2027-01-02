@@ -667,3 +667,94 @@ nomos_status_t nomos_store_spawn_package(nomos_store_t*     s,
     }
     return NOMOS_OK;
 }
+
+nomos_status_t nomos_store_attach_to_root(nomos_store_t*     s,
+                                          uint32_t           caller_pid,
+                                          nomos_root_cap_t   rw_root_cap,
+                                          const nomos_oid_t* child_oid) {
+    if (s == NULL || child_oid == NULL) {
+        return NOMOS_ERR_NULL;
+    }
+    int child_idx = find_obj_by_oid(s, child_oid);
+    if (child_idx < 0) {
+        return NOMOS_ERR_CAP_INVALID;
+    }
+
+    char        refs[NOMOS_STORE_MAX_REFS_PER_OBJ][17];
+    uint32_t    ref_cnt = 0U;
+    nomos_oid_t old_head;
+    bool        had_head = (nomos_store_root_head(s, rw_root_cap, &old_head, NULL) == NOMOS_OK);
+    if (had_head) {
+        if (nomos_oid_equal(&old_head, child_oid)) {
+            return NOMOS_OK;
+        }
+        int old_idx = find_obj_by_oid(s, &old_head);
+        if (old_idx >= 0) {
+            const void*        old_arena = s->objs[old_idx].sealed_ro_ptr;
+            const ndron_val_t* oroot     = ndron_root(old_arena);
+            uint32_t           otlen     = 0U;
+            const char*        otag      = (oroot != NULL && oroot->kind == (uint8_t)NDRON_TAGGED)
+                                               ? ndron_sym_lookup(old_arena, oroot->sym_or_len, &otlen)
+                                               : NULL;
+            if (otag != NULL && otlen == 7U && st_streq(otag, "Catalog")) {
+                const ndron_val_t* cmap  = ndron_tagged_inner(oroot);
+                const ndron_val_t* items = ndron_map_get_kw(old_arena, cmap, ":items");
+                if (items != NULL && items->kind == (uint8_t)NDRON_LIST) {
+                    for (uint32_t i = 0U; i < items->sym_or_len && ref_cnt + 1U < NOMOS_STORE_MAX_REFS_PER_OBJ; ++i) {
+                        const ndron_val_t* el   = ndron_list_get(items, i);
+                        uint32_t           rlen = 0U;
+                        const char*        rstr = ndron_sym_lookup(old_arena, el->sym_or_len, &rlen);
+                        if (rstr != NULL) {
+                            st_strlcpy(refs[ref_cnt++], 17U, rstr, rlen);
+                        }
+                    }
+                }
+            } else {
+                st_strlcpy(refs[ref_cnt++], 17U, s->objs[old_idx].hex_prefix, 16U);
+            }
+        }
+    }
+
+    for (uint32_t i = 0U; i < ref_cnt; ++i) {
+        if (st_streq(refs[i], s->objs[child_idx].hex_prefix)) {
+            return NOMOS_OK;
+        }
+    }
+    if (ref_cnt >= NOMOS_STORE_MAX_REFS_PER_OBJ) {
+        return NOMOS_ERR_NO_MEMORY;
+    }
+    st_strlcpy(refs[ref_cnt++], 17U, s->objs[child_idx].hex_prefix, 16U);
+
+    nomos_cap_t    cat_cap = NOMOS_CAP_INVALID;
+    void*          cat_mem = NULL;
+    nomos_status_t st      = nomos_sys_arena_create(s->kernel, caller_pid, &cat_cap, &cat_mem);
+    if (st != NOMOS_OK) {
+        return st;
+    }
+    ndron_builder_t b;
+    ndron_builder_init(&b, cat_mem, NDRON_ARENA_QUANTUM);
+    uint32_t croot  = 0U;
+    uint32_t cmap   = 0U;
+    uint32_t ckv    = 0U;
+    uint32_t lelems = 0U;
+    ndron_alloc_slots(&b, 1U, &croot);
+    ndron_set_tagged(&b, croot, "Catalog", 7U, &cmap);
+    ndron_set_map(&b, cmap, 1U, &ckv);
+    ndron_set_sym_kind(&b, ckv + 0U, NDRON_KEYWORD, "items", 5U);
+    ndron_set_list(&b, ckv + 16U, ref_cnt, &lelems);
+    for (uint32_t i = 0U; i < ref_cnt; ++i) {
+        ndron_set_sym_kind(&b, lelems + i * 16U, NDRON_REF, refs[i], (uint32_t)st_strlen(refs[i]));
+    }
+    if (ndron_builder_finish(&b, croot, NULL, NULL) != NDRON_OK) {
+        (void)nomos_sys_cap_drop(s->kernel, caller_pid, cat_cap);
+        return NOMOS_ERR_INVALID_DRON;
+    }
+
+    nomos_oid_t cat_oid;
+    st = nomos_store_put(s, caller_pid, &cat_cap, &cat_oid);
+    (void)nomos_sys_cap_drop(s->kernel, caller_pid, cat_cap);
+    if (st != NOMOS_OK) {
+        return st;
+    }
+    return nomos_store_root_cas(s, rw_root_cap, had_head ? &old_head : NULL, &cat_oid, NULL);
+}

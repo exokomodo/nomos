@@ -105,8 +105,11 @@ typedef struct virtq_used {
     uint16_t          avail_event;
 } virtq_used_t;
 
+#define VIRTIO_BLK_T_IN 0U
+#define VIRTIO_BLK_T_OUT 1U
+
 typedef struct virtio_blk_req_hdr {
-    uint32_t type; /* 0 = VIRTIO_BLK_T_IN (read) */
+    uint32_t type; /* 0 = VIRTIO_BLK_T_IN (read), 1 = VIRTIO_BLK_T_OUT (write) */
     uint32_t reserved;
     uint64_t sector;
 } virtio_blk_req_hdr_t;
@@ -189,6 +192,14 @@ bool nomos_virtio_blk_read_sector(uintptr_t                mmio_base,
                                   uint64_t                 sector,
                                   void*                    dst_512b,
                                   nomos_virtio_notify_fn_t aot_notify_fn);
+
+/* Executes a synchronous Sector write (`VIRTIO_BLK_T_OUT`) over VirtIO-Blk */
+bool nomos_virtio_blk_write_sector(uintptr_t                mmio_base,
+                                   uint32_t                 mmio_version,
+                                   void*                    dma_arena_16k,
+                                   uint64_t                 sector,
+                                   const void*              src_512b,
+                                   nomos_virtio_notify_fn_t aot_notify_fn);
 
 /* One-shot VirtIO-GPU 2D scanout initializer & frame presenter */
 bool nomos_virtio_gpu_present_2d(uintptr_t                mmio_base,

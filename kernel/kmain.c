@@ -354,6 +354,56 @@ typedef struct kernel_el0_pkg_ctx {
 
 static kernel_el0_pkg_ctx_t g_el0_pkg_ctx;
 
+typedef struct kernel_blk_ctx {
+    uintptr_t                mmio_base;
+    uint32_t                 mmio_ver;
+    void*                    dma_arena;
+    nomos_virtio_notify_fn_t aot_notify;
+} kernel_blk_ctx_t;
+
+static kernel_blk_ctx_t g_blk_ctx;
+static nomos_blk_io_t   g_blk_io;
+
+static bool kernel_blk_read_cb(void* ctx, uint64_t sector, void* dst_512b) {
+    kernel_blk_ctx_t* b = (kernel_blk_ctx_t*)ctx;
+    if (b == NULL || b->mmio_base == 0UL || b->dma_arena == NULL) {
+        return false;
+    }
+    return nomos_virtio_blk_read_sector(b->mmio_base, b->mmio_ver, b->dma_arena, sector, dst_512b, b->aot_notify);
+}
+
+static bool kernel_blk_write_cb(void* ctx, uint64_t sector, const void* src_512b) {
+    kernel_blk_ctx_t* b = (kernel_blk_ctx_t*)ctx;
+    if (b == NULL || b->mmio_base == 0UL || b->dma_arena == NULL) {
+        return false;
+    }
+    return nomos_virtio_blk_write_sector(b->mmio_base, b->mmio_ver, b->dma_arena, sector, src_512b, b->aot_notify);
+}
+
+static bool kernel_persist_store_and_bred(void* ctx, uint32_t* sectors_written_out) {
+    (void)ctx;
+    if (g_blk_ctx.mmio_base == 0UL) {
+        if (sectors_written_out != NULL) {
+            *sectors_written_out = 0U;
+        }
+        return false;
+    }
+    if (g_bred.line_count > 0U && g_nsh.shell_pid != 0U) {
+        nomos_cap_t tb_cap = NOMOS_CAP_INVALID;
+        void*       tb_mem = NULL;
+        if (nomos_sys_arena_create(&g_kernel, g_nsh.shell_pid, &tb_cap, &tb_mem) == NOMOS_OK) {
+            if (nomos_bred_build_dron(&g_bred, tb_mem, NULL) == NOMOS_OK) {
+                nomos_oid_t tb_oid;
+                if (nomos_store_put(&g_store, g_nsh.shell_pid, &tb_cap, &tb_oid) == NOMOS_OK) {
+                    (void)nomos_store_attach_to_root(&g_store, g_nsh.shell_pid, g_nsh.active_root_cap, &tb_oid);
+                }
+            }
+            (void)nomos_sys_cap_drop(&g_kernel, g_nsh.shell_pid, tb_cap);
+        }
+    }
+    return nomos_store_save_block_device(&g_store, &g_blk_io, sectors_written_out) == NOMOS_OK;
+}
+
 /* Dynamic `nsh` -> `compilerd` -> `ASID=2` `EL0` package executor with hardware fault containment */
 static bool kernel_nsh_exec_nir_el0(void*               ctx,
                                     const nir_module_t* mod,
@@ -582,9 +632,8 @@ static bool compile_and_run_bred_el0(int64_t arg_x0, int64_t* result_out, char* 
                 memcpy(oid_short, hex, 12U);
                 oid_short[12] = '\0';
             }
-        } else {
-            (void)nomos_sys_cap_drop(&g_kernel, g_nsh.shell_pid, pkg_cap);
         }
+        (void)nomos_sys_cap_drop(&g_kernel, g_nsh.shell_pid, pkg_cap);
     }
 
     bool     inject_ptr = (mod.param_count >= 1U && mod.param_types[0] == (uint8_t)NIR_TY_PTR);
@@ -697,9 +746,9 @@ static void exec_interactive_nsh_command(const char*       raw_line,
         return;
     }
     if (k_streq(raw_line, "help")) {
-        term_println("Commands: ps  |  run-el0 'fib-c23 12  |  run-el0 'tri-scm 100  |  query-tag 'Package");
+        term_println("Commands: ps  |  run-el0 'fib-c23 12  |  run-el0 'persist-cube 9  |  save-store");
         term_println("          compile-c 'sq \"long sq(long x) { return x * x; }\"  |  run-el0 'sq 9");
-        term_println("          compile-scm 'dbl \"(define (dbl x) (+ x x))\"  |  el0-test  |  theme  |  poweroff");
+        term_println("          compile-scm 'dbl \"(define (dbl x) (+ x x))\"  |  query-tag 'Package  |  poweroff");
         return;
     }
     if (k_streq(raw_line, "el0-test")) {
@@ -795,7 +844,7 @@ void nomos_kmain(void) {
     __asm__ volatile("mrs %0, MIDR_EL1" : "=r"(midr));
 
     uart_puts("\n============================================================\n");
-    uart_puts("[NOMOS] Nomos C23 Operating System v0.5.0 (M0-M10 Bred + Vector UI + EL0)\n");
+    uart_puts("[NOMOS] Nomos C23 Operating System v0.5.0 (M0-M11 Persistent BLAKE3 OS)\n");
     uart_puts("[NOMOS] Arch: aarch64 | EL=");
     uart_put_u64((current_el >> 2U) & 3ULL);
     uart_puts(" | MIDR=");
@@ -950,39 +999,89 @@ void nomos_kmain(void) {
     }
     memcpy((void*)el0_ro_dron_arena, sb_arena, 512U);
 
-    /* M3: `stored` BLAKE3 Content-Addressed Object DB, Datalog & `^Package` Spawn */
+    /* M3 & M11: `stored` BLAKE3 Content-Addressed DB + Cross-Reboot `virtio-blk` Journal Recovery! */
     KASSERT(nomos_store_init(&g_store, &g_kernel, store_pid) == NOMOS_OK, "store init");
+    g_blk_ctx = (kernel_blk_ctx_t){
+        .mmio_base  = blk_mmio,
+        .mmio_ver   = blk_ver,
+        .dma_arena  = blk_dma_arena,
+        .aot_notify = aot_notify,
+    };
+    g_blk_io = (nomos_blk_io_t){
+        .ctx           = &g_blk_ctx,
+        .total_sectors = 1024ULL,
+        .read_sector   = kernel_blk_read_cb,
+        .write_sector  = kernel_blk_write_cb,
+    };
+
+    nomos_root_cap_t sys_root            = 0ULL;
+    uint32_t         recovered_obj_count = 0U;
+    bool             recovered_from_disk =
+        (blk_mmio != 0UL &&
+         nomos_store_load_block_device(&g_store, &g_blk_io, "sys-root", &sys_root, &recovered_obj_count) == NOMOS_OK);
+
     nomos_oid_t sb_oid;
-    KASSERT(nomos_store_put(&g_store, drv_pid, &sb_cap, &sb_oid) == NOMOS_OK, "store put sb");
-
-    char sb_hex[65];
-    nomos_blake3_hex(sb_oid.bytes, sb_hex);
-    sb_hex[16] = '\0';
-
-    nomos_cap_t pkg_cap = NOMOS_CAP_INVALID;
-    void*       pkg_mem = NULL;
-    KASSERT(nomos_sys_arena_create(&g_kernel, init_pid, &pkg_cap, &pkg_mem) == NOMOS_OK, "pkg");
-    ndron_builder_t pb;
-    ndron_builder_init(&pb, pkg_mem, NDRON_ARENA_QUANTUM);
-    uint32_t proot = 0U;
-    uint32_t pmap  = 0U;
-    uint32_t pkv   = 0U;
-    uint32_t dkv   = 0U;
-    ndron_alloc_slots(&pb, 1U, &proot);
-    ndron_set_tagged(&pb, proot, "Package", 7U, &pmap);
-    ndron_set_map(&pb, pmap, 2U, &pkv);
-    ndron_set_sym_kind(&pb, pkv + 0U, NDRON_KEYWORD, "name", 4U);
-    ndron_set_bytes_kind(&pb, pkv + 16U, NDRON_STRING, "studio", 6U);
-    ndron_set_sym_kind(&pb, pkv + 32U, NDRON_KEYWORD, "deps", 4U);
-    ndron_set_map(&pb, pkv + 48U, 1U, &dkv);
-    ndron_set_sym_kind(&pb, dkv + 0U, NDRON_KEYWORD, "superblock", 10U);
-    ndron_set_sym_kind(&pb, dkv + 16U, NDRON_REF, sb_hex, 16U);
-    KASSERT(ndron_builder_finish(&pb, proot, NULL, NULL) == NDRON_OK, "pkg finish");
-
+    char        sb_hex[65];
     nomos_oid_t pkg_oid;
-    KASSERT(nomos_store_put(&g_store, init_pid, &pkg_cap, &pkg_oid) == NOMOS_OK, "store put pkg");
-    nomos_root_cap_t sys_root = 0ULL;
-    KASSERT(nomos_store_root_create(&g_store, init_pid, "sys-root", &pkg_oid, &sys_root) == NOMOS_OK, "root create");
+
+    if (recovered_from_disk) {
+        (void)nomos_sys_cap_drop(&g_kernel, drv_pid, sb_cap);
+        nomos_dl_query_t sbq;
+        memset(&sbq, 0, sizeof(sbq));
+        sbq.clause_count  = 1U;
+        sbq.clauses[0].op = NOMOS_DL_TAG_EQ;
+        memcpy(sbq.clauses[0].str_val, "DiskSuperblock", 15U);
+        uint32_t sb_hits = 0U;
+        KASSERT(nomos_store_query(&g_store, &sys_root, 1U, &sbq, &sb_oid, NULL, 1U, &sb_hits) == NOMOS_OK &&
+                    sb_hits == 1U,
+                "recovered DiskSuperblock query failed");
+        nomos_blake3_hex(sb_oid.bytes, sb_hex);
+        sb_hex[16] = '\0';
+
+        nomos_dl_query_t pkq;
+        memset(&pkq, 0, sizeof(pkq));
+        pkq.clause_count  = 2U;
+        pkq.clauses[0].op = NOMOS_DL_TAG_EQ;
+        memcpy(pkq.clauses[0].str_val, "Package", 8U);
+        pkq.clauses[1].op = NOMOS_DL_STR_EQ;
+        memcpy(pkq.clauses[1].key, "name", 5U);
+        memcpy(pkq.clauses[1].str_val, "studio", 7U);
+        uint32_t pk_hits = 0U;
+        KASSERT(nomos_store_query(&g_store, &sys_root, 1U, &pkq, &pkg_oid, NULL, 1U, &pk_hits) == NOMOS_OK &&
+                    pk_hits >= 1U,
+                "recovered studio ^Package query failed");
+    } else {
+        KASSERT(nomos_store_put(&g_store, drv_pid, &sb_cap, &sb_oid) == NOMOS_OK, "store put sb");
+        (void)nomos_sys_cap_drop(&g_kernel, drv_pid, sb_cap);
+
+        nomos_blake3_hex(sb_oid.bytes, sb_hex);
+        sb_hex[16] = '\0';
+
+        nomos_cap_t pkg_cap = NOMOS_CAP_INVALID;
+        void*       pkg_mem = NULL;
+        KASSERT(nomos_sys_arena_create(&g_kernel, init_pid, &pkg_cap, &pkg_mem) == NOMOS_OK, "pkg");
+        ndron_builder_t pb;
+        ndron_builder_init(&pb, pkg_mem, NDRON_ARENA_QUANTUM);
+        uint32_t proot = 0U;
+        uint32_t pmap  = 0U;
+        uint32_t pkv   = 0U;
+        uint32_t dkv   = 0U;
+        ndron_alloc_slots(&pb, 1U, &proot);
+        ndron_set_tagged(&pb, proot, "Package", 7U, &pmap);
+        ndron_set_map(&pb, pmap, 2U, &pkv);
+        ndron_set_sym_kind(&pb, pkv + 0U, NDRON_KEYWORD, "name", 4U);
+        ndron_set_bytes_kind(&pb, pkv + 16U, NDRON_STRING, "studio", 6U);
+        ndron_set_sym_kind(&pb, pkv + 32U, NDRON_KEYWORD, "deps", 4U);
+        ndron_set_map(&pb, pkv + 48U, 1U, &dkv);
+        ndron_set_sym_kind(&pb, dkv + 0U, NDRON_KEYWORD, "superblock", 10U);
+        ndron_set_sym_kind(&pb, dkv + 16U, NDRON_REF, sb_hex, 16U);
+        KASSERT(ndron_builder_finish(&pb, proot, NULL, NULL) == NDRON_OK, "pkg finish");
+
+        KASSERT(nomos_store_put(&g_store, init_pid, &pkg_cap, &pkg_oid) == NOMOS_OK, "store put pkg");
+        (void)nomos_sys_cap_drop(&g_kernel, init_pid, pkg_cap);
+        KASSERT(nomos_store_root_create(&g_store, init_pid, "sys-root", &pkg_oid, &sys_root) == NOMOS_OK,
+                "root create");
+    }
 
     uint32_t studio_pid = 0U;
     uint32_t dep_cnt    = 0U;
@@ -1074,36 +1173,41 @@ void nomos_kmain(void) {
 
     nomos_nsh_init(&g_nsh, &g_kernel, &g_store, nsh_pid, sys_root);
     nomos_nsh_set_nir_executor(&g_nsh, kernel_nsh_exec_nir_el0, &g_el0_pkg_ctx);
+    nomos_nsh_set_persister(&g_nsh, kernel_persist_store_and_bred, NULL);
     nsh_ref_t nsh_res = 0U;
     KASSERT(nomos_nsh_eval_line(&g_nsh, "ps | filter (fn (p) (> (:pid p) 1)) | count", &nsh_res) == NSH_OK,
             "M4 nsh pipeline failed");
     KASSERT(nomos_nsh_as_int(&g_nsh, nsh_res) == 6, "M4 nsh process count mismatch");
 
-    /* Compile C23 & R7RS Scheme `.nir` `^Package`s into `stored` and execute them in hardware `EL0` (`ASID=2`)! */
-    KASSERT(nomos_nsh_eval_line(&g_nsh,
-                                "compile-c 'fib-c23 \"long fib(long n) { long a = 0; long b = 1; "
-                                "for (long i = 0; i < n; i++) { long t = a + b; a = b; b = t; } return a; }\"",
-                                &nsh_res) == NSH_OK,
-            "M9 compile-c fib-c23 failed");
+    if (!recovered_from_disk) {
+        /* Cold Boot 1: Compile C23 & R7RS Scheme `.nir` `^Package`s into `stored`! */
+        KASSERT(nomos_nsh_eval_line(&g_nsh,
+                                    "compile-c 'fib-c23 \"long fib(long n) { long a = 0; long b = 1; "
+                                    "for (long i = 0; i < n; i++) { long t = a + b; a = b; b = t; } return a; }\"",
+                                    &nsh_res) == NSH_OK,
+                "M9 compile-c fib-c23 failed");
+        KASSERT(nomos_nsh_eval_line(&g_nsh,
+                                    "compile-scm 'tri-scm \"(define (tri n) (let loop ((i 1) (acc 0)) "
+                                    "(if (> i n) acc (loop (+ i 1) (+ acc i)))))\"",
+                                    &nsh_res) == NSH_OK,
+                "M9 compile-scm tri-scm failed");
+        KASSERT(nomos_nsh_eval_line(&g_nsh,
+                                    "compile-c 'arena-probe \"long probe(long* mem, long idx) { "
+                                    "mem[idx] = 777; return mem[idx]; }\"",
+                                    &nsh_res) == NSH_OK,
+                "M9 compile-c arena-probe failed");
+        KASSERT(nomos_nsh_eval_line(
+                    &g_nsh, "compile-c 'persist-cube \"long cube(long x) { return x * x * x; }\"", &nsh_res) == NSH_OK,
+                "M11 compile-c persist-cube failed");
+    }
+
+    /* Execute `.nir` `^Package`s in hardware `EL0` (`ASID=2`) — directly from disk on Warm Boot 2! */
     KASSERT(nomos_nsh_eval_line(&g_nsh, "run-el0 'fib-c23 12 | add 6", &nsh_res) == NSH_OK &&
                 nomos_nsh_as_int(&g_nsh, nsh_res) == 150,
             "M9 run-el0 fib-c23 failed");
-
-    KASSERT(nomos_nsh_eval_line(&g_nsh,
-                                "compile-scm 'tri-scm \"(define (tri n) (let loop ((i 1) (acc 0)) "
-                                "(if (> i n) acc (loop (+ i 1) (+ acc i)))))\"",
-                                &nsh_res) == NSH_OK,
-            "M9 compile-scm tri-scm failed");
     KASSERT(nomos_nsh_eval_line(&g_nsh, "100 | run-el0 'tri-scm", &nsh_res) == NSH_OK &&
                 nomos_nsh_as_int(&g_nsh, nsh_res) == 5050,
             "M9 run-el0 tri-scm failed");
-
-    /* Compile manual-memory C23 package & verify in-bounds `EL0` Arena access + OOB hardware fault containment! */
-    KASSERT(nomos_nsh_eval_line(&g_nsh,
-                                "compile-c 'arena-probe \"long probe(long* mem, long idx) { "
-                                "mem[idx] = 777; return mem[idx]; }\"",
-                                &nsh_res) == NSH_OK,
-            "M9 compile-c arena-probe failed");
     KASSERT(nomos_nsh_eval_line(&g_nsh, "run-el0 'arena-probe 128", &nsh_res) == NSH_OK &&
                 nomos_nsh_as_int(&g_nsh, nsh_res) == 777,
             "M9 run-el0 in-bounds manual memory failed");
@@ -1111,8 +1215,16 @@ void nomos_kmain(void) {
     KASSERT(nomos_nsh_eval_line(&g_nsh, "run-el0 'arena-probe 2048", &nsh_res) == NSH_ERR_EXEC &&
                 g_el0_contained_faults == faults_before + 1ULL,
             "M9 run-el0 OOB manual memory fault not contained by ASID=2 MMU!");
+    KASSERT(nomos_nsh_eval_line(&g_nsh, "run-el0 'persist-cube 9", &nsh_res) == NSH_OK &&
+                nomos_nsh_as_int(&g_nsh, nsh_res) == 729,
+            "M11 run-el0 persist-cube failed!");
     sys_root = g_nsh.active_root_cap;
 
+    if (recovered_from_disk) {
+        uart_puts("[NOMOS] M11 Cross-Reboot Recovery OK: BLAKE3-verified ");
+        uart_put_u64(recovered_obj_count);
+        uart_puts(" objects, persist-cube(9) @ EL0 => 729\n");
+    }
     uart_puts("[NOMOS] M4/M9 nsh + C23/Scheme->NIR @ EL0 (ASID=2) OK: fib-c23(12)+6=150, tri-scm(100)=5050\n");
 
     /* M5, M7 & M10: Register 3 overlapping draggable 2x Retina Z-ordered windows (`nsh`, `Studio`, `Bred IDE`) */
@@ -1225,21 +1337,54 @@ void nomos_kmain(void) {
 
     nomos_bred_init(&g_bred, "bred_live.c", NOMOS_BRED_LANG_C23);
     g_bred.visible_rows = 16U;
-    nomos_bred_set_text(&g_bred, BRED_C23_TEMPLATE);
-    nomos_bred_set_cursor(&g_bred, 2U, 13U);
+    bool restored_bred  = false;
+    if (recovered_from_disk) {
+        nomos_dl_query_t tbq;
+        memset(&tbq, 0, sizeof(tbq));
+        tbq.clause_count  = 1U;
+        tbq.clauses[0].op = NOMOS_DL_TAG_EQ;
+        memcpy(tbq.clauses[0].str_val, "TextBuffer", 11U);
+        const void* tb_arenas[8];
+        uint32_t    tb_hits = 0U;
+        if (nomos_store_query(&g_store, &g_nsh.active_root_cap, 1U, &tbq, NULL, tb_arenas, 8U, &tb_hits) == NOMOS_OK &&
+            tb_hits > 0U) {
+            uint32_t last_tb = (tb_hits <= 8U ? tb_hits : 8U) - 1U;
+            if (nomos_bred_load_dron(&g_bred, tb_arenas[last_tb], NDRON_ARENA_QUANTUM) == NOMOS_OK) {
+                g_bred.visible_rows = 16U;
+                restored_bred       = true;
+            }
+        }
+    }
+    if (!restored_bred) {
+        nomos_bred_set_text(&g_bred, BRED_C23_TEMPLATE);
+        nomos_bred_set_cursor(&g_bred, 2U, 13U);
+    }
     KASSERT(nomos_bred_publish_slot(&g_bred, &g_kernel, bred_pid, bred_buf_w, NULL) == NOMOS_OK, "bred publish");
 
     int64_t bred_arg_x0   = 12;
     int64_t bred_boot_ret = 0;
     char    bred_status[112];
     bred_status[0] = '\0';
-    KASSERT(compile_and_run_bred_el0(bred_arg_x0, &bred_boot_ret, bred_status, sizeof(bred_status)) &&
-                bred_boot_ret == 144,
-            "M10 Bred live C23 -> NIR -> EL0 compile/run failed!");
+    KASSERT(compile_and_run_bred_el0(bred_arg_x0, &bred_boot_ret, bred_status, sizeof(bred_status)),
+            "M10 Bred live -> NIR -> EL0 compile/run failed!");
+    if (!restored_bred) {
+        KASSERT(bred_boot_ret == 144, "M10 Bred default template result mismatch");
+    }
+
+    if (!recovered_from_disk && blk_mmio != 0UL) {
+        KASSERT(nomos_nsh_eval_line(&g_nsh, "save-store", &nsh_res) == NSH_OK &&
+                    nomos_nsh_as_int(&g_nsh, nsh_res) >= 8,
+                "M11 virtio-blk store checkpoint failed!");
+        uart_puts("[NOMOS] M11 virtio-blk Checkpoint OK: persisted ");
+        uart_put_u64(g_store.obj_count);
+        uart_puts(" objects (");
+        uart_put_u64((uint64_t)nomos_nsh_as_int(&g_nsh, nsh_res));
+        uart_puts(" sectors) to disk\n");
+    }
 
     static const char BRED_BTN_ID_BUF[4][12]  = {":b-run", ":b-c23", ":b-scm", ":b-undo"};
-    static const char BRED_BTN_LBL_BUF[4][22] = {
-        "Compile & Run @ EL0", "C23 Template", "Scheme Template", "Undo (Ctrl+Z)"};
+    static const char BRED_BTN_LBL_BUF[4][24] = {
+        "Compile & Save @ EL0", "C23 Template", "Scheme Template", "Undo (Ctrl+Z)"};
     const char* bred_btn_ids[4];
     const char* bred_btn_labels[4];
     for (uint32_t b = 0U; b < 4U; ++b) {
@@ -1256,13 +1401,17 @@ void nomos_kmain(void) {
 
     /* Seed initial nsh window frame */
     term_println("Nomos Lisp-1 Shell (nsh) - Drag Any Window Titlebar | Click Window to Focus");
-    term_println("  run-el0 'fib-c23 12  |  run-el0 'bred-live 12  |  query-tag 'Package | count");
+    term_println("  run-el0 'fib-c23 12  |  run-el0 'persist-cube 9  |  save-store  |  query-tag 'Package");
     term_println("--------------------------------------------------------------------------------");
-    term_println("[boot] M9 C23 & Scheme -> NIR @ EL0 (ASID=2): fib-c23(12)=>144, tri-scm(100)=>5050");
-    term_println("[boot] M10 Bred ^TextBuffer + Anti-Aliased Vector Font + Z-Order Drag Ready!");
+    if (recovered_from_disk) {
+        term_println("[boot] M11 Cross-Reboot Recovery: BLAKE3-verified store & Bred buffer from virtio-blk!");
+    } else {
+        term_println("[boot] M11 Checkpoint: formatted & persisted BLAKE3 store to virtio-blk!");
+    }
+    term_println("[boot] M9/M10 Bred ^TextBuffer + Vector Font + EL0 (ASID=2) Active!");
 
-    static const char NSH_BTN_ID_BUF[5][12]  = {":q-ps", ":q-fib", ":q-scm", ":q-pkgs", ":q-clear"};
-    static const char NSH_BTN_LBL_BUF[5][14] = {"ps", "fib-c23 12", "tri-scm 100", "packages", "clear"};
+    static const char NSH_BTN_ID_BUF[5][12]  = {":q-ps", ":q-fib", ":q-save", ":q-pkgs", ":q-clear"};
+    static const char NSH_BTN_LBL_BUF[5][14] = {"ps", "fib-c23 12", "save-store", "packages", "clear"};
     const char*       nsh_btn_ids[5];
     const char*       nsh_btn_labels[5];
     for (uint32_t b = 0U; b < 5U; ++b) {
@@ -1343,7 +1492,7 @@ void nomos_kmain(void) {
     uart_puts("B) OK\n");
 
     uint64_t elapsed_ticks = nomos_arch_timer_ticks() - t0;
-    uart_puts("[NOMOS] SELF-TEST PASS: M0-M10 Full OS Stack Verified (");
+    uart_puts("[NOMOS] SELF-TEST PASS: M0-M11 Full OS Stack Verified (");
     uart_put_u64(elapsed_ticks);
     uart_puts(" ticks)\n");
 
@@ -1469,7 +1618,7 @@ void nomos_kmain(void) {
             } else if (nsh_btn_idx == 1) {
                 quick_cmd = "run-el0 'fib-c23 12";
             } else if (nsh_btn_idx == 2) {
-                quick_cmd = "run-el0 'tri-scm 100";
+                quick_cmd = "save-store";
             } else if (nsh_btn_idx == 3) {
                 quick_cmd = "query-tag 'Package";
             } else if (nsh_btn_idx == 4) {
@@ -1518,7 +1667,12 @@ void nomos_kmain(void) {
         nomos_ui_begin(&g_bred_ui, "Bred Live NIR IDE - ^TextBuffer (Drag Any Titlebar!)", 96, 686, 1440, 882);
         if (nomos_ui_button_row(&g_bred_ui, 4U, bred_btn_ids, bred_btn_labels, &bred_btn_idx)) {
             if (bred_btn_idx == 0) {
-                (void)compile_and_run_bred_el0(bred_arg_x0, NULL, bred_status, sizeof(bred_status));
+                if (compile_and_run_bred_el0(bred_arg_x0, NULL, bred_status, sizeof(bred_status))) {
+                    uint32_t secs = 0U;
+                    if (kernel_persist_store_and_bred(NULL, &secs)) {
+                        k_append_str(bred_status, sizeof(bred_status), " [Saved]");
+                    }
+                }
             } else if (bred_btn_idx == 1) {
                 nomos_bred_init(&g_bred, "bred_live.c", NOMOS_BRED_LANG_C23);
                 g_bred.visible_rows = 16U;
@@ -1618,7 +1772,7 @@ void nomos_kmain(void) {
         uint32_t anim_phase = frame_counter + (uint32_t)(gain_db + 60);
         (void)nomos_compositor_render_desktop(&g_compositor,
                                               active_theme,
-                                              "NOMOS v0.5  |  Bred ^TextBuffer IDE + Vector UI + EL0 ASID",
+                                              "NOMOS v0.5  |  Persistent BLAKE3 Store + Bred IDE + EL0 ASID",
                                               right_bar,
                                               g_hid.cursor_x,
                                               g_hid.cursor_y,

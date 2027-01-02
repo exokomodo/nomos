@@ -378,8 +378,8 @@ def build_uefi_pe32plus(elf_bytes: bytes) -> bytes:
 
 
 def build_test_disk_image() -> bytes:
-    """Create a 64 KB raw virtual disk with a binary DRON v2 ^DiskSuperblock at Sector 0."""
-    disk = bytearray(65536)
+    """Create a 512 KB raw virtual disk (1024 sectors) with ^DiskSuperblock at Sector 0."""
+    disk = bytearray(524288)
     # Header (64B): magic="NDRN", ver=2, flags=SEALED(1), total=168, root=64, symtab=128, syms=2
     struct.pack_into(
         "<IHHIIIIII32s",

@@ -9,7 +9,7 @@ See [Proposal 0004](../workspace/planning/proposals/0004-nomos.md) and
 [Design 0004](../workspace/planning/designs/0004-nomos.md) in `exokomodo/workspace` for the full
 6-layer system specification.
 
-## Implemented Architecture (`M0` – `M10`)
+## Implemented Architecture (`M0` – `M11`)
 
 - **`M0` — `DRON v2` ("Arena-DRON") & `NIR` Bytecode Verifier — `include/nomos/ndron.h`, `include/nomos/nir.h`:**
   - Zero-allocation, freestanding-clean C23 16 KB binary arena codec with O(1) interned symbols,
@@ -78,19 +78,26 @@ See [Proposal 0004](../workspace/planning/proposals/0004-nomos.md) and
   - Native freestanding `Bred` code editor publishing zero-parse `DRON v2` `^TextBuffer` arenas
     with 64-step delta Undo/Redo, smart C23/Scheme indentation, syntax highlighting, and one-click
     compilation & execution in hardware `EL0` (`ASID=2`).
+- **`M11` — Writable `virtio-blk` Persistent `BLAKE3` Store & Cross-Reboot Recovery — `include/nomos/stored.h`, `include/nomos/virtio_nir.h`, `src/nomos/stored.c`:**
+  - Synchronous `VIRTIO_BLK_T_OUT` (`nomos_virtio_blk_write_sector`) DMA driver ringing hardware
+    virtqueues through AOT-compiled `.nir` (`virtio_notify.nir`).
+  - Crash-safe `NCKP` persistent block-device checkpointing (`nomos_store_save_block_device` /
+    `nomos_store_load_block_device`) with atomic Sector-1 commit ordering and streaming
+    `BLAKE3-256` verification over both the Root CAS table and sealed `DRON v2` object stream,
+    preserving compiled `.nir` `^Package`s and `Bred` `^TextBuffer` documents across reboots.
 
 ## Quickstart
 
 ```sh
-# Format check + 8 Bazel C23 test suites (ASan/UBSan & Release)
+# Format check + 10 Bazel C23 test suites (ASan/UBSan & Release)
 make check
 make test
 make test CONFIG=release
 
-# Boot live interactive 800x600 Nomos Graphical Desktop window (macOS HVF + Cocoa / Linux GTK)
+# Boot live interactive 2560x1600 Retina Nomos Graphical Desktop window (persistent build/user-disk.img)
 make run
 
-# Boot headless M0-M7 bare-metal aarch64 OS self-test + VirtIO-Blk/GPU in QEMU
+# Boot headless 2-boot M0-M11 bare-metal aarch64 OS + cross-reboot BLAKE3 persistence test in QEMU
 make qemu-test
 
 # Boot via EDK2 UEFI firmware (BOOTAA64.EFI)

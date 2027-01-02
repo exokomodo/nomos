@@ -24,6 +24,7 @@ enum nsh_builtin_id {
     BI_COMPILE_C,
     BI_COMPILE_SCM,
     BI_RUN_EL0,
+    BI_SAVE_STORE,
 };
 
 static void sh_zero(void* dst, size_t n) {
@@ -259,6 +260,14 @@ void nomos_nsh_set_nir_executor(nomos_nsh_t* sh, nomos_nsh_exec_nir_fn_t fn, voi
     sh->exec_nir_ctx = ctx;
 }
 
+void nomos_nsh_set_persister(nomos_nsh_t* sh, nomos_nsh_persist_fn_t fn, void* ctx) {
+    if (sh == NULL) {
+        return;
+    }
+    sh->persist_fn  = fn;
+    sh->persist_ctx = ctx;
+}
+
 void nomos_nsh_init(nomos_nsh_t*     sh,
                     nomos_kernel_t*  kernel,
                     nomos_store_t*   store,
@@ -306,6 +315,7 @@ void nomos_nsh_init(nomos_nsh_t*     sh,
     reg_builtin(sh, "compile-scm", BI_COMPILE_SCM, 2U);
     reg_builtin(sh, "run-el0", BI_RUN_EL0, 1U);
     reg_builtin(sh, "run-pkg", BI_RUN_EL0, 1U);
+    reg_builtin(sh, "save-store", BI_SAVE_STORE, 0U);
 }
 
 /* ---------------- Reader (S-expressions, 'quote, {:maps}, ^Tags) ---------------- */
@@ -945,9 +955,10 @@ apply_callable(nomos_nsh_t* sh, nsh_ref_t fn_val, const nsh_ref_t* args, uint32_
             (void)nomos_sys_cap_drop(sh->kernel, sh->shell_pid, pkg_cap);
             return NSH_ERR_OOM;
         }
-        nomos_oid_t pkg_oid;
-        if (nomos_store_put(sh->store, sh->shell_pid, &pkg_cap, &pkg_oid) != NOMOS_OK) {
-            (void)nomos_sys_cap_drop(sh->kernel, sh->shell_pid, pkg_cap);
+        nomos_oid_t    pkg_oid;
+        nomos_status_t pst = nomos_store_put(sh->store, sh->shell_pid, &pkg_cap, &pkg_oid);
+        (void)nomos_sys_cap_drop(sh->kernel, sh->shell_pid, pkg_cap);
+        if (pst != NOMOS_OK) {
             return NSH_ERR_OOM;
         }
         if (nomos_store_attach_to_root(sh->store, sh->shell_pid, sh->active_root_cap, &pkg_oid) != NOMOS_OK) {
@@ -1034,6 +1045,21 @@ apply_callable(nomos_nsh_t* sh, nsh_ref_t fn_val, const nsh_ref_t* args, uint32_
             return NSH_ERR_EXEC;
         }
         *out = mk_int(sh, ret_val);
+        return NSH_OK;
+    }
+    case BI_SAVE_STORE: {
+        if (argc != 0U) {
+            return NSH_ERR_ARITY;
+        }
+        if (sh->persist_fn == NULL) {
+            *out = mk_int(sh, 0);
+            return NSH_OK;
+        }
+        uint32_t sectors = 0U;
+        if (!sh->persist_fn(sh->persist_ctx, &sectors)) {
+            return NSH_ERR_EXEC;
+        }
+        *out = mk_int(sh, (int64_t)sectors);
         return NSH_OK;
     }
     default:

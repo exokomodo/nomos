@@ -13,6 +13,26 @@
     } while (0)
 
 static uint8_t g_m3_slabs[24U * NDRON_ARENA_QUANTUM] __attribute__((aligned(NDRON_ARENA_QUANTUM)));
+static uint8_t g_m11_reboot_slabs[24U * NDRON_ARENA_QUANTUM] __attribute__((aligned(NDRON_ARENA_QUANTUM)));
+static uint8_t g_sim_disk[256U * 512U];
+
+static bool sim_disk_read(void* ctx, uint64_t sector, void* dst_512b) {
+    uint8_t* disk = (uint8_t*)ctx;
+    if (sector >= 256ULL) {
+        return false;
+    }
+    memcpy(dst_512b, disk + sector * 512ULL, 512U);
+    return true;
+}
+
+static bool sim_disk_write(void* ctx, uint64_t sector, const void* src_512b) {
+    uint8_t* disk = (uint8_t*)ctx;
+    if (sector >= 256ULL) {
+        return false;
+    }
+    memcpy(disk + sector * 512ULL, src_512b, 512U);
+    return true;
+}
 
 static nomos_oid_t put_dron_str(nomos_store_t* s, uint32_t pid, const char* dron_text) {
     nomos_cap_t cap = NOMOS_CAP_INVALID;
@@ -148,6 +168,51 @@ int main(void) {
     CHECK(bred_pid > 1U && verified_deps == 1U);
     CHECK(strcmp(k.procs[bred_pid].name, "bred") == 0);
 
-    printf("All M3 BLAKE3 content-addressed store, Datalog, and ^Package sysroot tests passed.\n");
+    /* 4. M11 Crash-Safe BLAKE3 Block-Device Checkpoint, Cold-Reboot Recovery & Bit-Flip Rejection */
+    memset(g_sim_disk, 0, sizeof(g_sim_disk));
+    nomos_blk_io_t bio = {
+        .ctx           = g_sim_disk,
+        .total_sectors = 256ULL,
+        .read_sector   = sim_disk_read,
+        .write_sector  = sim_disk_write,
+    };
+
+    /* Unformatted disk returns NOMOS_ERR_EMPTY cleanly */
+    nomos_kernel_t k2;
+    uint32_t       init2_pid  = 0U;
+    uint32_t       store2_pid = 0U;
+    CHECK(nomos_kernel_init(&k2, g_m11_reboot_slabs, 24U, &init2_pid) == NOMOS_OK);
+    CHECK(nomos_sys_spawn(&k2, init2_pid, "stored", NOMOS_CAP_INVALID, NOMOS_XFER_MOVE, &store2_pid, NULL, NULL) ==
+          NOMOS_OK);
+    nomos_store_t recovered_store;
+    CHECK(nomos_store_init(&recovered_store, &k2, store2_pid) == NOMOS_OK);
+    nomos_root_cap_t rec_root    = 0ULL;
+    uint32_t         loaded_objs = 0U;
+    CHECK(nomos_store_load_block_device(&recovered_store, &bio, "alice-ws", &rec_root, &loaded_objs) ==
+          NOMOS_ERR_EMPTY);
+
+    /* Save entire `store` (6 objects + 2 roots) to block device */
+    uint32_t written_sectors = 0U;
+    CHECK(nomos_store_save_block_device(&store, &bio, &written_sectors) == NOMOS_OK);
+    CHECK(written_sectors >= 8U);
+
+    /* Recover into completely cold `k2` / `recovered_store` and verify Datalog + ^Package spawn! */
+    CHECK(nomos_store_load_block_device(&recovered_store, &bio, "alice-ws", &rec_root, &loaded_objs) == NOMOS_OK);
+    CHECK(loaded_objs == store.obj_count && rec_root != 0ULL);
+
+    uint32_t rec_hits = 0U;
+    CHECK(nomos_store_query(&recovered_store, &rec_root, 1U, &q, hits, NULL, 8U, &rec_hits) == NOMOS_OK);
+    CHECK(rec_hits == 1U && nomos_oid_equal(&hits[0], &doc1));
+    /* `secret` remains unreachable from `alice-ws` after reboot! */
+    CHECK(nomos_store_get(&recovered_store, init2_pid, rec_root, &secret, NULL, &doc1_ptr) == NOMOS_ERR_CAP_RIGHTS);
+
+    /* Corrupt 1 bit inside Sector 3 (Object stream) -> BLAKE3-256 MUST reject tampered disk! */
+    g_sim_disk[3U * 512U + 44U] ^= 0x01U;
+    nomos_store_t tampered_store;
+    CHECK(nomos_store_init(&tampered_store, &k2, store2_pid) == NOMOS_OK);
+    CHECK(nomos_store_load_block_device(&tampered_store, &bio, "alice-ws", &rec_root, NULL) == NOMOS_ERR_INVALID_DRON);
+    CHECK(tampered_store.obj_count == 0U);
+
+    printf("All M3 & M11 BLAKE3 persistent store, Datalog, ^Package sysroot, and recovery tests passed.\n");
     return 0;
 }

@@ -93,8 +93,9 @@ endif
 
 .PHONY: run
 run: kernel ## Boot live interactive 2560x1600 Retina Nomos Graphical Desktop window in QEMU
+	[ -f build/user-disk.img ] || cp build/disk.img build/user-disk.img
 	$(QEMU_AARCH64) -M virt $(QEMU_DISPLAY_ARGS) -m 256M -serial stdio -no-reboot \
-		-drive file=build/disk.img,if=none,format=raw,readonly=on,id=hd0 \
+		-drive file=build/user-disk.img,if=none,format=raw,readonly=off,id=hd0 \
 		-device virtio-blk-device,drive=hd0 \
 		-device virtio-gpu-device,xres=2560,yres=1600 \
 		-device virtio-keyboard-device \
@@ -102,16 +103,26 @@ run: kernel ## Boot live interactive 2560x1600 Retina Nomos Graphical Desktop wi
 		-kernel build/nomos-arm64.img
 
 .PHONY: qemu-test
-qemu-test: kernel ## Boot freestanding aarch64 microkernel + VirtIO devices in QEMU
+qemu-test: kernel ## Boot freestanding aarch64 microkernel twice to verify M0-M11 & cross-reboot persistence
+	cp build/disk.img build/qemu-test-disk.img
 	$(QEMU_AARCH64) -M virt -cpu cortex-a72 -m 256M -display none -serial stdio -monitor none -no-reboot \
-		-drive file=build/disk.img,if=none,format=raw,readonly=on,id=hd0 \
+		-drive file=build/qemu-test-disk.img,if=none,format=raw,readonly=off,id=hd0 \
 		-device virtio-blk-device,drive=hd0 \
 		-device virtio-gpu-device \
-		-kernel build/nomos-arm64.img </dev/null >build/qemu-direct.log 2>&1
-	cat build/qemu-direct.log
-	grep -aFq "[NOMOS] virtio-blk DMA OK" build/qemu-direct.log
-	grep -aFq "[NOMOS] SELF-TEST PASS" build/qemu-direct.log
-	echo "✅ QEMU ARM64 bare-metal MMU + W^X + NIR VirtIO boot & self-test passed"
+		-kernel build/nomos-arm64.img </dev/null >build/qemu-boot1.log 2>&1
+	cat build/qemu-boot1.log
+	grep -aFq "[NOMOS] virtio-blk DMA OK" build/qemu-boot1.log
+	grep -aFq "[NOMOS] M11 virtio-blk Checkpoint OK" build/qemu-boot1.log
+	grep -aFq "[NOMOS] SELF-TEST PASS" build/qemu-boot1.log
+	$(QEMU_AARCH64) -M virt -cpu cortex-a72 -m 256M -display none -serial stdio -monitor none -no-reboot \
+		-drive file=build/qemu-test-disk.img,if=none,format=raw,readonly=off,id=hd0 \
+		-device virtio-blk-device,drive=hd0 \
+		-device virtio-gpu-device \
+		-kernel build/nomos-arm64.img </dev/null >build/qemu-boot2.log 2>&1
+	cat build/qemu-boot2.log
+	grep -aFq "[NOMOS] M11 Cross-Reboot Recovery OK" build/qemu-boot2.log
+	grep -aFq "[NOMOS] SELF-TEST PASS" build/qemu-boot2.log
+	echo "✅ QEMU ARM64 bare-metal M0-M11 + 2-Boot BLAKE3 Persistent Store recovery passed"
 
 .PHONY: qemu-uefi-test
 qemu-uefi-test: kernel ## Boot UEFI BOOTAA64.EFI under EDK2 firmware in QEMU
@@ -119,10 +130,11 @@ qemu-uefi-test: kernel ## Boot UEFI BOOTAA64.EFI under EDK2 firmware in QEMU
 		echo "EDK2 firmware not found at $(EDK2_CODE_FD); skipping UEFI test"; \
 		exit 0; \
 	fi
+	cp build/disk.img build/qemu-uefi-disk.img
 	$(QEMU_AARCH64) -M virt -cpu cortex-a72 -m 256M -display none -serial stdio -monitor none -no-reboot \
 		-drive if=pflash,format=raw,readonly=on,file="$(EDK2_CODE_FD)" \
 		-drive file=fat:rw:build/esp,format=raw,if=virtio \
-		-drive file=build/disk.img,if=none,format=raw,readonly=on,id=hd0 \
+		-drive file=build/qemu-uefi-disk.img,if=none,format=raw,readonly=off,id=hd0 \
 		-device virtio-blk-device,drive=hd0 \
 		-device virtio-gpu-device </dev/null >build/qemu-uefi.log 2>&1
 	tail -n 16 build/qemu-uefi.log

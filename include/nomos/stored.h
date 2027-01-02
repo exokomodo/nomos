@@ -158,6 +158,29 @@ nomos_status_t nomos_store_attach_to_root(nomos_store_t*     s,
                                           nomos_root_cap_t   rw_root_cap,
                                           const nomos_oid_t* child_oid);
 
+/* Milestone M11 — Crash-safe `BLAKE3-256` persistent block-device checkpoint & recovery */
+#define NOMOS_DISK_CKPT_MAGIC 0x504B434EU /* "NCKP" */
+#define NOMOS_DISK_OBJ_MAGIC 0x4A424F4EU  /* "NOBJ" */
+
+typedef bool (*nomos_blk_read_fn_t)(void* ctx, uint64_t sector, void* dst_512b);
+typedef bool (*nomos_blk_write_fn_t)(void* ctx, uint64_t sector, const void* src_512b);
+
+typedef struct nomos_blk_io {
+    void*                ctx;
+    uint64_t             total_sectors;
+    nomos_blk_read_fn_t  read_sector;
+    nomos_blk_write_fn_t write_sector;
+} nomos_blk_io_t;
+
+nomos_status_t
+nomos_store_save_block_device(const nomos_store_t* s, const nomos_blk_io_t* bio, uint32_t* sectors_written_out);
+
+nomos_status_t nomos_store_load_block_device(nomos_store_t*        s,
+                                             const nomos_blk_io_t* bio,
+                                             const char*           primary_root_name,
+                                             nomos_root_cap_t*     primary_rw_cap_out,
+                                             uint32_t*             objs_loaded_out);
+
 bool nomos_oid_equal(const nomos_oid_t* a, const nomos_oid_t* b);
 
 #ifdef __cplusplus

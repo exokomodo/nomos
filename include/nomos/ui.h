@@ -24,7 +24,7 @@ extern "C" {
  */
 
 #define NOMOS_SPIRV_MAGIC 0x07230203U
-#define NOMOS_UI_MAX_WIDGETS 32U
+#define NOMOS_UI_MAX_WIDGETS 34U
 #define NOMOS_UI_MAX_WINDOWS 8U
 #define NOMOS_UI_MAX_INTENTS 16U
 
@@ -51,7 +51,7 @@ typedef struct nomos_ui_widget_spec {
     const char* role;
     const char* id_kw;
     char        id_buf[24];
-    char        label_buf[80];
+    char        label_buf[104];
     int64_t     val;
     int64_t     min_val;
     int64_t     max_val;
@@ -81,6 +81,7 @@ typedef struct nomos_ui_client {
     int32_t                   win_y;
     int32_t                   win_w;
     int32_t                   win_h;
+    int32_t                   scale;
     int32_t                   layout_cursor_y;
     uint32_t                  widget_count;
     nomos_ui_widget_spec_t    widgets[NOMOS_UI_MAX_WIDGETS];
@@ -130,6 +131,8 @@ void nomos_ui_client_init(nomos_ui_client_t* ui,
                           uint32_t           app_pid,
                           nomos_cap_t        slot_write_cap,
                           nomos_cap_t        intent_recv_ep);
+
+void nomos_ui_set_scale(nomos_ui_client_t* ui, int32_t scale);
 
 void nomos_ui_begin(nomos_ui_client_t* ui, const char* window_title, int32_t x, int32_t y, int32_t w, int32_t h);
 

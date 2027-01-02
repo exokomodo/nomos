@@ -86,17 +86,17 @@ kernel: ## Cross-compile freestanding aarch64 microkernel Image and UEFI BOOTAA6
 	cp build/BOOTAA64.EFI build/esp/EFI/BOOT/BOOTAA64.EFI
 
 ifeq ($(UNAME_S),Darwin)
-QEMU_DISPLAY_ARGS ?= -accel hvf -cpu host -display cocoa
+QEMU_DISPLAY_ARGS ?= -accel hvf -cpu host -display cocoa,zoom-to-fit=on,show-cursor=off
 else
-QEMU_DISPLAY_ARGS ?= -cpu cortex-a72 -display gtk
+QEMU_DISPLAY_ARGS ?= -cpu cortex-a72 -display gtk,zoom-to-fit=on,show-cursor=off
 endif
 
 .PHONY: run
-run: kernel ## Boot live interactive 800x600 Nomos Graphical Desktop window in QEMU
+run: kernel ## Boot live interactive 2560x1600 Retina Nomos Graphical Desktop window in QEMU
 	$(QEMU_AARCH64) -M virt $(QEMU_DISPLAY_ARGS) -m 256M -serial stdio -no-reboot \
 		-drive file=build/disk.img,if=none,format=raw,readonly=on,id=hd0 \
 		-device virtio-blk-device,drive=hd0 \
-		-device virtio-gpu-device \
+		-device virtio-gpu-device,xres=2560,yres=1600 \
 		-device virtio-keyboard-device \
 		-device virtio-tablet-device \
 		-kernel build/nomos-arm64.img

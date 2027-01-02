@@ -32,12 +32,20 @@
 #define ARM64_PTE_UXN (1ULL << 54)
 #define ARM64_PTE_XN (ARM64_PTE_PXN | ARM64_PTE_UXN)
 
-/* QEMU `virt` ARM GICv2 MMIO Addresses & Generic Virtual Timer PPI */
+/* QEMU `virt` ARM GICv2 / GICv3 MMIO Addresses & Generic Virtual Timer PPI */
 #define ARM64_GICD_BASE 0x08000000UL
 #define ARM64_GICC_BASE 0x08010000UL
+#define ARM64_GICR_BASE 0x080A0000UL
+#define ARM64_GICR_SGI_BASE 0x080B0000UL
 #define ARM64_GICD_CTLR 0x000U
 #define ARM64_GICD_ISENABLER0 0x100U
 #define ARM64_GICD_IPRIORITYR 0x400U
+#define ARM64_GICD_PIDR2 0xFFE8U
+#define ARM64_GICR_WAKER 0x0014U
+#define ARM64_GICR_IGROUPR0 0x0080U
+#define ARM64_GICR_ISENABLER0 0x0100U
+#define ARM64_GICR_IPRIORITYR 0x0400U
+#define ARM64_GICR_IGRPMODR0 0x0D00U
 #define ARM64_GICC_CTLR 0x000U
 #define ARM64_GICC_PMR 0x004U
 #define ARM64_GICC_IAR 0x00CU
@@ -97,6 +105,7 @@ static volatile uint64_t  g_timer_irq_count      = 0ULL;
 static volatile uint64_t  g_el0_irq_count        = 0ULL;
 static volatile uint64_t  g_preempt_switch_count = 0ULL;
 static volatile uint64_t  g_timer_quantum_ticks  = 0ULL;
+static volatile uint32_t  g_gic_version          = 2U;
 static volatile bool      g_gic_irq_unmasked     = false;
 static volatile bool      g_preempt_enabled      = false;
 static volatile bool      g_el0_running          = false;
@@ -514,10 +523,15 @@ uint64_t nomos_trap_handler_c(nomos_trap_frame_t* frame, uint64_t esr, uint64_t 
 }
 
 void nomos_irq_handler_c(nomos_trap_frame_t* frame) {
-    uint32_t iar   = *(volatile uint32_t*)(ARM64_GICC_BASE + ARM64_GICC_IAR);
-    uint32_t intid = iar & 0x3FFU;
+    uint64_t iar = 0ULL;
+    if (g_gic_version >= 3U) {
+        __asm__ volatile("mrs %0, S3_0_C12_C12_0" : "=r"(iar)); /* ICC_IAR1_EL1 */
+    } else {
+        iar = (uint64_t)(*(volatile uint32_t*)(ARM64_GICC_BASE + ARM64_GICC_IAR));
+    }
+    uint32_t intid = (uint32_t)(iar & 0x3FFULL);
     if (intid >= 1020U) {
-        return; /* Spurious GICv2 interrupt */
+        return; /* Spurious GIC interrupt */
     }
     if (intid == ARM64_IRQ_VTIMER_PPI) {
         g_timer_irq_count++;
@@ -527,8 +541,12 @@ void nomos_irq_handler_c(nomos_trap_frame_t* frame) {
         uint64_t q = g_timer_quantum_ticks;
         __asm__ volatile("msr cntv_tval_el0, %0" : : "r"(q));
     }
-    /* Signal End-Of-Interrupt to GICC BEFORE any preemptive context switch! */
-    *(volatile uint32_t*)(ARM64_GICC_BASE + ARM64_GICC_EOIR) = iar;
+    /* Signal End-Of-Interrupt to GICv3 ICC_EOIR1_EL1 or GICv2 GICC_EOIR BEFORE context switch! */
+    if (g_gic_version >= 3U) {
+        __asm__ volatile("msr S3_0_C12_C12_1, %0; isb" : : "r"(iar)); /* ICC_EOIR1_EL1 */
+    } else {
+        *(volatile uint32_t*)(ARM64_GICC_BASE + ARM64_GICC_EOIR) = (uint32_t)iar;
+    }
 
     if (intid == ARM64_IRQ_VTIMER_PPI && g_preempt_enabled && (frame->spsr & 0xFULL) != 0ULL) {
         g_preempt_switch_count++;
@@ -543,16 +561,50 @@ static void nomos_arch_init_gic_timer(uint64_t timer_hz, uint32_t tick_hz) {
     uint64_t quantum      = (tick_hz > 0U && timer_hz >= tick_hz) ? (timer_hz / (uint64_t)tick_hz) : 100000ULL;
     g_timer_quantum_ticks = quantum;
 
-    /* Configure GICv2 Distributor (`GICD`) & CPU Interface (`GICC`) for PPI INTID 27 */
-    *(volatile uint32_t*)(ARM64_GICD_BASE + ARM64_GICD_CTLR) = 0U;
-    volatile uint8_t* prio     = (volatile uint8_t*)(ARM64_GICD_BASE + ARM64_GICD_IPRIORITYR);
-    prio[ARM64_IRQ_VTIMER_PPI] = 0x80U;
-    *(volatile uint32_t*)(ARM64_GICD_BASE + ARM64_GICD_ISENABLER0) = (1U << ARM64_IRQ_VTIMER_PPI);
-    *(volatile uint32_t*)(ARM64_GICD_BASE + ARM64_GICD_CTLR)       = 1U;
+    /* Official ARMv8 GICv3 vs GICv2 detection: check ID_AA64PFR0_EL1.GIC[27:24] + ICC_SRE_EL1.SRE */
+    uint64_t pfr0   = 0ULL;
+    bool     has_v3 = false;
+    __asm__ volatile("mrs %0, id_aa64pfr0_el1" : "=r"(pfr0));
+    if (((pfr0 >> 24U) & 0xFULL) >= 1ULL) {
+        uint64_t sre = 0ULL;
+        __asm__ volatile("mrs %0, S3_0_C12_C12_5" : "=r"(sre));
+        sre |= 1ULL;
+        __asm__ volatile("msr S3_0_C12_C12_5, %0; isb" : : "r"(sre));
+        __asm__ volatile("mrs %0, S3_0_C12_C12_5" : "=r"(sre));
+        has_v3 = ((sre & 1ULL) != 0ULL);
+    }
+    if (has_v3) {
+        g_gic_version                                            = 3U;
+        *(volatile uint32_t*)(ARM64_GICD_BASE + ARM64_GICD_CTLR) = 0x37U;
+        uint32_t waker = *(volatile uint32_t*)(ARM64_GICR_BASE + ARM64_GICR_WAKER);
+        *(volatile uint32_t*)(ARM64_GICR_BASE + ARM64_GICR_WAKER) = waker & ~2U;
+        for (uint32_t sp = 0U; sp < 200000U; ++sp) {
+            if ((*(volatile uint32_t*)(ARM64_GICR_BASE + ARM64_GICR_WAKER) & 4U) == 0U) {
+                break;
+            }
+        }
+        *(volatile uint32_t*)(ARM64_GICR_SGI_BASE + ARM64_GICR_IGROUPR0)  = 0xFFFFFFFFU;
+        *(volatile uint32_t*)(ARM64_GICR_SGI_BASE + ARM64_GICR_IGRPMODR0) = 0x00000000U;
+        volatile uint8_t* rprio     = (volatile uint8_t*)(ARM64_GICR_SGI_BASE + ARM64_GICR_IPRIORITYR);
+        rprio[ARM64_IRQ_VTIMER_PPI] = 0x80U;
+        *(volatile uint32_t*)(ARM64_GICR_SGI_BASE + ARM64_GICR_ISENABLER0) = (1U << ARM64_IRQ_VTIMER_PPI);
+        __asm__ volatile("dsb sy; isb" : : : "memory");
 
-    *(volatile uint32_t*)(ARM64_GICC_BASE + ARM64_GICC_PMR)  = 0xF0U;
-    *(volatile uint32_t*)(ARM64_GICC_BASE + ARM64_GICC_CTLR) = 1U;
-    __asm__ volatile("dsb sy; isb" : : : "memory");
+        __asm__ volatile("msr S3_0_C4_C6_0, %0" : : "r"(0xF0ULL));     /* ICC_PMR_EL1 */
+        __asm__ volatile("msr S3_0_C12_C12_3, %0" : : "r"(0ULL));      /* ICC_BPR1_EL1 */
+        __asm__ volatile("msr S3_0_C12_C12_7, %0; isb" : : "r"(1ULL)); /* ICC_IGRPEN1_EL1 */
+    } else {
+        g_gic_version                                            = 2U;
+        *(volatile uint32_t*)(ARM64_GICD_BASE + ARM64_GICD_CTLR) = 0U;
+        volatile uint8_t* prio     = (volatile uint8_t*)(ARM64_GICD_BASE + ARM64_GICD_IPRIORITYR);
+        prio[ARM64_IRQ_VTIMER_PPI] = 0x80U;
+        *(volatile uint32_t*)(ARM64_GICD_BASE + ARM64_GICD_ISENABLER0) = (1U << ARM64_IRQ_VTIMER_PPI);
+        *(volatile uint32_t*)(ARM64_GICD_BASE + ARM64_GICD_CTLR)       = 1U;
+
+        *(volatile uint32_t*)(ARM64_GICC_BASE + ARM64_GICC_PMR)  = 0xF0U;
+        *(volatile uint32_t*)(ARM64_GICC_BASE + ARM64_GICC_CTLR) = 1U;
+        __asm__ volatile("dsb sy; isb" : : : "memory");
+    }
 
     /* Arm Generic Virtual Timer (`CNTV_CTL_EL0 = ENABLE(1)`) and unmask `PSTATE.I` */
     __asm__ volatile("msr cntv_tval_el0, %0\n"
@@ -581,11 +633,11 @@ static bool nomos_arch_init_vectors_and_mmu(
         g_mmu_l1[i]     = 0ULL;
         uint64_t pa_2m  = 0x40000000ULL + ((uint64_t)i << 21U);
         g_mmu_l2_ram[i] = pa_2m | ARM64_PTE_VALID | ARM64_PTE_ATTR_NORMAL | ARM64_PTE_AP_RW_EL1 | ARM64_PTE_SH_INNER |
-                          ARM64_PTE_AF | ARM64_PTE_UXN;
+                          ARM64_PTE_AF | ARM64_PTE_NG | ARM64_PTE_UXN;
     }
 
-    g_mmu_l1[0] =
-        0x00000000ULL | ARM64_PTE_VALID | ARM64_PTE_ATTR_DEVICE | ARM64_PTE_AP_RW_EL1 | ARM64_PTE_AF | ARM64_PTE_XN;
+    g_mmu_l1[0] = 0x00000000ULL | ARM64_PTE_VALID | ARM64_PTE_ATTR_DEVICE | ARM64_PTE_AP_RW_EL1 | ARM64_PTE_AF |
+                  ARM64_PTE_NG | ARM64_PTE_XN;
     g_mmu_l1[1] = ((uint64_t)(uintptr_t)g_mmu_l2_ram) | ARM64_PTE_VALID | ARM64_PTE_TABLE;
 
     g_fine_l2_index = (uint32_t)((fine_region_addr - 0x40000000UL) >> 21U);
@@ -593,7 +645,7 @@ static bool nomos_arch_init_vectors_and_mmu(
     for (size_t p = 0U; p < 512U; ++p) {
         uint64_t pa_4k   = (uint64_t)g_fine_l2_base + ((uint64_t)p << 12U);
         g_mmu_l3_fine[p] = pa_4k | ARM64_PTE_VALID | ARM64_PTE_PAGE | ARM64_PTE_ATTR_NORMAL | ARM64_PTE_AP_RW_EL1 |
-                           ARM64_PTE_SH_INNER | ARM64_PTE_AF | ARM64_PTE_UXN;
+                           ARM64_PTE_SH_INNER | ARM64_PTE_AF | ARM64_PTE_NG | ARM64_PTE_UXN;
     }
     g_mmu_l2_ram[g_fine_l2_index] = ((uint64_t)(uintptr_t)g_mmu_l3_fine) | ARM64_PTE_VALID | ARM64_PTE_TABLE;
 
@@ -649,7 +701,7 @@ static bool nomos_arch_protect_16k_arena(uintptr_t addr_16k, bool readable, bool
             g_mmu_l3_fine[first_p + i] = 0ULL;
         } else {
             uint64_t pte = (uint64_t)va | ARM64_PTE_VALID | ARM64_PTE_PAGE | ARM64_PTE_ATTR_NORMAL |
-                           ARM64_PTE_SH_INNER | ARM64_PTE_AF;
+                           ARM64_PTE_SH_INNER | ARM64_PTE_AF | ARM64_PTE_NG;
             pte |= writable ? ARM64_PTE_AP_RW_EL1 : ARM64_PTE_AP_RO_EL1;
             if (!executable) {
                 pte |= ARM64_PTE_XN;
@@ -677,19 +729,19 @@ static void nomos_el0_vas_init(nomos_el0_vas_t* vas, uint16_t asid, uint32_t own
     for (size_t i = 0U; i < 512U; ++i) {
         vas->l1[i]     = 0ULL;
         uint64_t pa_2m = 0x40000000ULL + ((uint64_t)i << 21U);
-        /* Kernel RAM is strictly EL1-only (`AP_RW_EL1 | UXN`): EL0 triggers Permission Fault! */
+        /* Kernel RAM is strictly EL1-only (`AP_RW_EL1 | UXN | NG`): EL0 triggers Permission Fault! */
         vas->l2_ram[i] = pa_2m | ARM64_PTE_VALID | ARM64_PTE_ATTR_NORMAL | ARM64_PTE_AP_RW_EL1 | ARM64_PTE_SH_INNER |
-                         ARM64_PTE_AF | ARM64_PTE_UXN;
+                         ARM64_PTE_AF | ARM64_PTE_NG | ARM64_PTE_UXN;
     }
-    /* Device MMIO (UART, GIC, VirtIO) is strictly EL1-only (`AP_RW_EL1 | XN`) */
-    vas->l1[0] =
-        0x00000000ULL | ARM64_PTE_VALID | ARM64_PTE_ATTR_DEVICE | ARM64_PTE_AP_RW_EL1 | ARM64_PTE_AF | ARM64_PTE_XN;
+    /* Device MMIO (UART, GIC, VirtIO) is strictly EL1-only (`AP_RW_EL1 | XN | NG`) */
+    vas->l1[0] = 0x00000000ULL | ARM64_PTE_VALID | ARM64_PTE_ATTR_DEVICE | ARM64_PTE_AP_RW_EL1 | ARM64_PTE_AF |
+                 ARM64_PTE_NG | ARM64_PTE_XN;
     vas->l1[1] = ((uint64_t)(uintptr_t)vas->l2_ram) | ARM64_PTE_VALID | ARM64_PTE_TABLE;
 
     for (size_t p = 0U; p < 512U; ++p) {
         uint64_t pa_4k    = (uint64_t)g_fine_l2_base + ((uint64_t)p << 12U);
         vas->l3_arenas[p] = pa_4k | ARM64_PTE_VALID | ARM64_PTE_PAGE | ARM64_PTE_ATTR_NORMAL | ARM64_PTE_AP_RW_EL1 |
-                            ARM64_PTE_SH_INNER | ARM64_PTE_AF | ARM64_PTE_UXN;
+                            ARM64_PTE_SH_INNER | ARM64_PTE_AF | ARM64_PTE_NG | ARM64_PTE_UXN;
     }
     vas->l2_ram[g_fine_l2_index] = ((uint64_t)(uintptr_t)vas->l3_arenas) | ARM64_PTE_VALID | ARM64_PTE_TABLE;
 

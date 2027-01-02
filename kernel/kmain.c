@@ -894,7 +894,9 @@ void nomos_kmain(void) {
     KASSERT(g_preempt_progress_a == 2U && g_preempt_progress_b == 2U && g_timer_irq_count >= 2ULL &&
                 g_preempt_switch_count >= 2ULL,
             "GICv2 Timer IRQ preemptive scheduling failed!");
-    uart_puts("[NOMOS] M8 EL0 Isolation (ASID=1, 3 faults contained) + GICv2 Preemptive Timer IRQs (");
+    uart_puts("[NOMOS] M8 EL0 Isolation (ASID=1, 3 faults contained) + GICv");
+    uart_put_u64(g_gic_version);
+    uart_puts(" Preemptive Timer IRQs (");
     uart_put_u64(g_timer_irq_count);
     uart_puts(") OK\n");
 
@@ -1235,7 +1237,9 @@ void nomos_kmain(void) {
 
         char irq_badge[80];
         irq_badge[0] = '\0';
-        k_append_str(irq_badge, sizeof(irq_badge), "GICv2 Timer IRQs (250 Hz): ");
+        k_append_str(irq_badge, sizeof(irq_badge), "GICv");
+        k_append_i64(irq_badge, sizeof(irq_badge), (int64_t)g_gic_version);
+        k_append_str(irq_badge, sizeof(irq_badge), " Timer IRQs (250 Hz): ");
         k_append_i64(irq_badge, sizeof(irq_badge), (int64_t)g_timer_irq_count);
 
         nomos_ui_begin(&g_studio_ui, "Signal Studio + EL0 Supervisor", 1580, 76, 952, 1492);

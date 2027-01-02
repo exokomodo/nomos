@@ -1,0 +1,58 @@
+load("@rules_cc//cc:defs.bzl", "cc_test")
+load("//:defs.bzl", "NOMOS_COPTS")
+
+cc_test(
+    name = "ndron_test",
+    srcs = ["ndron.test.c"],
+    copts = NOMOS_COPTS,
+    deps = ["//:nomos"],
+)
+
+cc_test(
+    name = "nir_aot_test",
+    srcs = ["nir_aot.test.c"],
+    copts = NOMOS_COPTS,
+    deps = ["//:nomos"],
+)
+
+cc_test(
+    name = "ipc_model_test",
+    srcs = ["ipc_model.test.c"],
+    copts = NOMOS_COPTS,
+    deps = ["//:nomos"],
+)
+
+cc_test(
+    name = "virtio_nir_test",
+    srcs = ["virtio_nir.test.c"],
+    copts = NOMOS_COPTS,
+    deps = ["//:nomos"],
+)
+
+cc_test(
+    name = "stored_test",
+    srcs = ["stored.test.c"],
+    copts = NOMOS_COPTS,
+    deps = ["//:nomos"],
+)
+
+cc_test(
+    name = "nsh_test",
+    srcs = ["nsh.test.c"],
+    copts = NOMOS_COPTS,
+    deps = ["//:nomos"],
+)
+
+cc_test(
+    name = "ui_compositor_test",
+    srcs = ["ui_compositor.test.c"],
+    copts = NOMOS_COPTS,
+    deps = ["//:nomos"],
+)
+
+cc_test(
+    name = "m6_net_x86_test",
+    srcs = ["m6_net_x86.test.c"],
+    copts = NOMOS_COPTS,
+    deps = ["//:nomos"],
+)

@@ -9,7 +9,7 @@ See [Proposal 0004](../workspace/planning/proposals/0004-nomos.md) and
 [Design 0004](../workspace/planning/designs/0004-nomos.md) in `exokomodo/workspace` for the full
 6-layer system specification.
 
-## Implemented Architecture (`M0` – `M8`)
+## Implemented Architecture (`M0` – `M9`)
 
 - **`M0` — `DRON v2` ("Arena-DRON") & `NIR` Bytecode Verifier — `include/nomos/ndron.h`, `include/nomos/nir.h`:**
   - Zero-allocation, freestanding-clean C23 16 KB binary arena codec with O(1) interned symbols,
@@ -58,8 +58,16 @@ See [Proposal 0004](../workspace/planning/proposals/0004-nomos.md) and
     `AP_RW_EL0 | XN` `SP_EL0` stack, `AP_RO_EL0 | XN` sealed `DRON v2` arenas, unmapped peer arenas,
     and `AP_RW_EL1` kernel protection).
   - Genuine `eret` drop to `EL0` (`CurrentEL == 0`), `EL0 -> EL1` `svc #0` syscall bridge, non-fatal
-    `EL0` synchronous fault containment, and ARM GICv2 + Generic Virtual Timer (`INTID 27`)
+    `EL0` synchronous fault containment, and ARM GICv2/GICv3 + Generic Virtual Timer (`INTID 27`)
     preemptive thread scheduling across `VBAR_EL1 + 0x280` & `+ 0x480`.
+- **`M9` — Freestanding C23 & R7RS Scheme -> `.nir` Compilers & `EL0` Package Execution — `include/nomos/lang_nir.h`, `src/nomos/lang_nir.c`:**
+  - Zero-allocation freestanding `nomos_c2nir_compile` (C23 subset with zero-GC manual pointer
+    indexing, `for`/`while` loops, `dron_rel_ptr`, and `__driver` MMIO intrinsics) and
+    `nomos_scm2nir_compile` (R7RS Scheme subset with zero-GC named-`let` tail-loop lowering,
+    typed `:ptr`/`:cap` parameters, and DRON intrinsics) targeting statically verified `.nir`.
+  - `DRON v2` `^Package` `.nir` bytecode bundles sealed into `stored` (`BLAKE3-256`) and live
+    `compile-c`, `compile-scm`, and `run-el0` commands in `nsh` executing compiled packages inside
+    `ASID=2` `EL0` hardware sandboxes with 16 KB manual-memory Arena guard-page fault containment.
 
 ## Quickstart
 

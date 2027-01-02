@@ -2,6 +2,8 @@
 #define NOMOS_NSH_H
 
 #include <nomos/ipc.h>
+#include <nomos/lang_nir.h>
+#include <nomos/nir.h>
 #include <nomos/stored.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -49,7 +51,15 @@ typedef enum nsh_status {
     NSH_ERR_TYPE    = -3,
     NSH_ERR_ARITY   = -4,
     NSH_ERR_OOM     = -5,
+    NSH_ERR_EXEC    = -6,
 } nsh_status_t;
+
+typedef bool (*nomos_nsh_exec_nir_fn_t)(void*               ctx,
+                                        const nir_module_t* mod,
+                                        bool                inject_scratch_ptr,
+                                        const int64_t*      i64_args,
+                                        uint32_t            i64_argc,
+                                        int64_t*            ret_out);
 
 typedef uint32_t nsh_ref_t;
 #define NSH_NIL_REF 0U
@@ -74,10 +84,12 @@ typedef struct nsh_binding {
 } nsh_binding_t;
 
 typedef struct nomos_nsh {
-    nomos_kernel_t*  kernel;
-    nomos_store_t*   store;
-    uint32_t         shell_pid;
-    nomos_root_cap_t active_root_cap;
+    nomos_kernel_t*         kernel;
+    nomos_store_t*          store;
+    uint32_t                shell_pid;
+    nomos_root_cap_t        active_root_cap;
+    nomos_nsh_exec_nir_fn_t exec_nir_fn;
+    void*                   exec_nir_ctx;
 
     uint32_t      node_count;
     uint32_t      str_used;
@@ -91,6 +103,8 @@ void nomos_nsh_init(nomos_nsh_t*     sh,
                     nomos_store_t*   store,
                     uint32_t         shell_pid,
                     nomos_root_cap_t active_root_cap);
+
+void nomos_nsh_set_nir_executor(nomos_nsh_t* sh, nomos_nsh_exec_nir_fn_t fn, void* ctx);
 
 nsh_status_t nomos_nsh_eval_line(nomos_nsh_t* sh, const char* line, nsh_ref_t* result_out);
 

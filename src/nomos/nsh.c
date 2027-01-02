@@ -1,3 +1,5 @@
+#include <nomos/aot_x86_64.h>
+#include <nomos/blake3.h>
 #include <nomos/nsh.h>
 
 enum nsh_builtin_id {
@@ -19,6 +21,9 @@ enum nsh_builtin_id {
     BI_PS,
     BI_SPAWN,
     BI_QUERY_TAG,
+    BI_COMPILE_C,
+    BI_COMPILE_SCM,
+    BI_RUN_EL0,
 };
 
 static void sh_zero(void* dst, size_t n) {
@@ -175,6 +180,85 @@ static void reg_builtin(nomos_nsh_t* sh, const char* name, uint8_t bi_id, uint8_
     bind_global(sh, name, nlen, r);
 }
 
+#ifndef NOMOS_FREESTANDING
+static bool default_host_exec_nir(void*               ctx,
+                                  const nir_module_t* mod,
+                                  bool                inject_scratch_ptr,
+                                  const int64_t*      i64_args,
+                                  uint32_t            i64_argc,
+                                  int64_t*            ret_out) {
+    (void)ctx;
+    if (mod == NULL || ret_out == NULL || (mod->flags & NIR_MOD_DRIVER) != 0U) {
+        return false;
+    }
+    if ((inject_scratch_ptr && i64_argc > 2U) || (!inject_scratch_ptr && i64_argc > 3U)) {
+        return false;
+    }
+    nomos_code_arena_t code;
+    if (nomos_aot_mint_wx_host(mod, &code) != NOMOS_AOT_OK) {
+        return false;
+    }
+
+    int64_t a0  = (i64_argc >= 1U && i64_args != NULL) ? i64_args[0] : 0;
+    int64_t a1  = (i64_argc >= 2U && i64_args != NULL) ? i64_args[1] : 0;
+    int64_t a2  = (i64_argc >= 3U && i64_args != NULL) ? i64_args[2] : 0;
+    int64_t ret = 0;
+
+    if (inject_scratch_ptr) {
+        uint8_t scratch[NDRON_ARENA_QUANTUM] __attribute__((aligned(16)));
+        sh_zero(scratch, sizeof(scratch));
+        if (i64_argc == 0U) {
+            typedef int64_t (*fn_p0_t)(void*);
+            fn_p0_t fn = NULL;
+            sh_copy(&fn, &code.rx_base, sizeof(fn));
+            ret = fn(scratch);
+        } else if (i64_argc == 1U) {
+            typedef int64_t (*fn_p1_t)(void*, int64_t);
+            fn_p1_t fn = NULL;
+            sh_copy(&fn, &code.rx_base, sizeof(fn));
+            ret = fn(scratch, a0);
+        } else {
+            typedef int64_t (*fn_p2_t)(void*, int64_t, int64_t);
+            fn_p2_t fn = NULL;
+            sh_copy(&fn, &code.rx_base, sizeof(fn));
+            ret = fn(scratch, a0, a1);
+        }
+    } else if (i64_argc == 0U) {
+        typedef int64_t (*fn0_t)(void);
+        fn0_t fn = NULL;
+        sh_copy(&fn, &code.rx_base, sizeof(fn));
+        ret = fn();
+    } else if (i64_argc == 1U) {
+        typedef int64_t (*fn1_t)(int64_t);
+        fn1_t fn = NULL;
+        sh_copy(&fn, &code.rx_base, sizeof(fn));
+        ret = fn(a0);
+    } else if (i64_argc == 2U) {
+        typedef int64_t (*fn2_t)(int64_t, int64_t);
+        fn2_t fn = NULL;
+        sh_copy(&fn, &code.rx_base, sizeof(fn));
+        ret = fn(a0, a1);
+    } else {
+        typedef int64_t (*fn3_t)(int64_t, int64_t, int64_t);
+        fn3_t fn = NULL;
+        sh_copy(&fn, &code.rx_base, sizeof(fn));
+        ret = fn(a0, a1, a2);
+    }
+
+    nomos_aot_free_code_arena(&code);
+    *ret_out = (mod->ret_type == (uint8_t)NIR_TY_VOID) ? 0 : ret;
+    return true;
+}
+#endif
+
+void nomos_nsh_set_nir_executor(nomos_nsh_t* sh, nomos_nsh_exec_nir_fn_t fn, void* ctx) {
+    if (sh == NULL) {
+        return;
+    }
+    sh->exec_nir_fn  = fn;
+    sh->exec_nir_ctx = ctx;
+}
+
 void nomos_nsh_init(nomos_nsh_t*     sh,
                     nomos_kernel_t*  kernel,
                     nomos_store_t*   store,
@@ -188,6 +272,9 @@ void nomos_nsh_init(nomos_nsh_t*     sh,
     sh->store           = store;
     sh->shell_pid       = shell_pid;
     sh->active_root_cap = active_root_cap;
+#ifndef NOMOS_FREESTANDING
+    sh->exec_nir_fn = default_host_exec_nir;
+#endif
 
     /* Node 0 is canonical NIL */
     sh->node_count    = 1U;
@@ -215,6 +302,10 @@ void nomos_nsh_init(nomos_nsh_t*     sh,
     reg_builtin(sh, "ps", BI_PS, 0U);
     reg_builtin(sh, "spawn", BI_SPAWN, 1U);
     reg_builtin(sh, "query-tag", BI_QUERY_TAG, 1U);
+    reg_builtin(sh, "compile-c", BI_COMPILE_C, 2U);
+    reg_builtin(sh, "compile-scm", BI_COMPILE_SCM, 2U);
+    reg_builtin(sh, "run-el0", BI_RUN_EL0, 1U);
+    reg_builtin(sh, "run-pkg", BI_RUN_EL0, 1U);
 }
 
 /* ---------------- Reader (S-expressions, 'quote, {:maps}, ^Tags) ---------------- */
@@ -285,14 +376,31 @@ static nsh_status_t read_expr(nsh_lexer_t* lx, nsh_ref_t* out, bool* was_parens_
 
     if (c == '"') {
         lx->pos++;
-        size_t start = lx->pos;
+        char   decoded[2048];
+        size_t dlen = 0U;
         while (lx->pos < lx->len && lx->src[lx->pos] != '"') {
-            lx->pos++;
+            char ch = lx->src[lx->pos++];
+            if (ch == '\\' && lx->pos < lx->len) {
+                char esc = lx->src[lx->pos++];
+                if (esc == 'n') {
+                    ch = '\n';
+                } else if (esc == 't') {
+                    ch = '\t';
+                } else if (esc == 'r') {
+                    ch = '\r';
+                } else {
+                    ch = esc;
+                }
+            }
+            if (dlen + 1U >= sizeof(decoded)) {
+                return NSH_ERR_OOM;
+            }
+            decoded[dlen++] = ch;
         }
         if (lx->pos >= lx->len) {
             return NSH_ERR_SYNTAX;
         }
-        *out = mk_text(lx->sh, NSH_VAL_STR, lx->src + start, lx->pos - start);
+        *out = mk_text(lx->sh, NSH_VAL_STR, decoded, dlen);
         lx->pos++;
         return NSH_OK;
     }
@@ -520,6 +628,8 @@ static nsh_ref_t dron_to_nsh_val(nomos_nsh_t* sh, const void* arena, const ndron
         }
         return mk_map(sh, reverse_list(sh, rev));
     }
+    case NDRON_BYTES:
+        return mk_text(sh, NSH_VAL_STR, "<nir-bytecode>", 14U);
     default:
         return NSH_NIL_REF;
     }
@@ -796,6 +906,134 @@ apply_callable(nomos_nsh_t* sh, nsh_ref_t fn_val, const nsh_ref_t* args, uint32_
             rev = mk_cons(sh, dron_to_nsh_val(sh, arenas[i], ndron_root(arenas[i])), rev);
         }
         *out = reverse_list(sh, rev);
+        return NSH_OK;
+    }
+    case BI_COMPILE_C:
+    case BI_COMPILE_SCM: {
+        bool is_scm = ((enum nsh_builtin_id)sh->nodes[fn_val].i64 == BI_COMPILE_SCM);
+        if (argc != 2U || sh->kernel == NULL || sh->store == NULL) {
+            return NSH_ERR_ARITY;
+        }
+        uint8_t nk = sh->nodes[args[0]].kind;
+        if ((nk != (uint8_t)NSH_VAL_SYM && nk != (uint8_t)NSH_VAL_STR) ||
+            sh->nodes[args[1]].kind != (uint8_t)NSH_VAL_STR) {
+            return NSH_ERR_TYPE;
+        }
+        char   pkg_name[32];
+        size_t pn_len = sh->nodes[args[0]].str_len < 31U ? sh->nodes[args[0]].str_len : 31U;
+        sh_copy(pkg_name, sh->str_pool + sh->nodes[args[0]].str_off, pn_len);
+        pkg_name[pn_len] = '\0';
+
+        const char* src     = sh->str_pool + sh->nodes[args[1]].str_off;
+        size_t      src_len = sh->nodes[args[1]].str_len;
+
+        nir_module_t        mod;
+        nomos_lang_diag_t   diag;
+        nomos_lang_status_t cst = is_scm ? nomos_scm2nir_compile(src, src_len, &mod, NULL, 0U, &diag)
+                                         : nomos_c2nir_compile(src, src_len, &mod, NULL, 0U, &diag);
+        if (cst != NOMOS_LANG_OK) {
+            return NSH_ERR_EXEC;
+        }
+
+        nomos_cap_t pkg_cap = NOMOS_CAP_INVALID;
+        void*       pkg_mem = NULL;
+        if (nomos_sys_arena_create(sh->kernel, sh->shell_pid, &pkg_cap, &pkg_mem) != NOMOS_OK) {
+            return NSH_ERR_OOM;
+        }
+        const char* lang_tag = is_scm ? "scheme" : "c23";
+        if (nomos_package_build_nir(pkg_mem, pkg_name, lang_tag, &mod, NULL) != NOMOS_OK) {
+            (void)nomos_sys_cap_drop(sh->kernel, sh->shell_pid, pkg_cap);
+            return NSH_ERR_OOM;
+        }
+        nomos_oid_t pkg_oid;
+        if (nomos_store_put(sh->store, sh->shell_pid, &pkg_cap, &pkg_oid) != NOMOS_OK) {
+            (void)nomos_sys_cap_drop(sh->kernel, sh->shell_pid, pkg_cap);
+            return NSH_ERR_OOM;
+        }
+        if (nomos_store_attach_to_root(sh->store, sh->shell_pid, sh->active_root_cap, &pkg_oid) != NOMOS_OK) {
+            return NSH_ERR_OOM;
+        }
+
+        char oid_hex[65];
+        nomos_blake3_hex(pkg_oid.bytes, oid_hex);
+        char oid_tag[24] = "blake3/";
+        sh_copy(oid_tag + 7U, oid_hex, 16U);
+        oid_tag[23] = '\0';
+
+        nsh_ref_t pairs = NSH_NIL_REF;
+        pairs           = mk_cons(
+            sh, mk_cons(sh, mk_text(sh, NSH_VAL_KW, "oid", 3U), mk_text(sh, NSH_VAL_STR, oid_tag, 23U)), pairs);
+        pairs = mk_cons(
+            sh, mk_cons(sh, mk_text(sh, NSH_VAL_KW, "arity", 5U), mk_int(sh, (int64_t)mod.param_count)), pairs);
+        pairs = mk_cons(
+            sh,
+            mk_cons(sh, mk_text(sh, NSH_VAL_KW, "lang", 4U), mk_text(sh, NSH_VAL_STR, lang_tag, sh_strlen(lang_tag))),
+            pairs);
+        pairs = mk_cons(
+            sh, mk_cons(sh, mk_text(sh, NSH_VAL_KW, "name", 4U), mk_text(sh, NSH_VAL_STR, pkg_name, pn_len)), pairs);
+        *out = mk_tagged(sh, "Package", 7U, mk_map(sh, pairs));
+        return NSH_OK;
+    }
+    case BI_RUN_EL0: {
+        if (argc < 1U || sh->store == NULL || sh->exec_nir_fn == NULL) {
+            return NSH_ERR_ARITY;
+        }
+        uint8_t nk = sh->nodes[args[0]].kind;
+        if (nk != (uint8_t)NSH_VAL_SYM && nk != (uint8_t)NSH_VAL_STR) {
+            return NSH_ERR_TYPE;
+        }
+
+        nomos_dl_query_t q;
+        sh_zero(&q, sizeof(q));
+        q.clause_count  = 2U;
+        q.clauses[0].op = NOMOS_DL_TAG_EQ;
+        sh_copy(q.clauses[0].str_val, "Package", 8U);
+        q.clauses[1].op = NOMOS_DL_STR_EQ;
+        sh_copy(q.clauses[1].key, "name", 5U);
+        size_t pn_len = sh->nodes[args[0]].str_len < 31U ? sh->nodes[args[0]].str_len : 31U;
+        sh_copy(q.clauses[1].str_val, sh->str_pool + sh->nodes[args[0]].str_off, pn_len);
+        q.clauses[1].str_val[pn_len] = '\0';
+
+        const void* arenas[16];
+        uint32_t    count = 0U;
+        if (nomos_store_query(sh->store, &sh->active_root_cap, 1U, &q, NULL, arenas, 16U, &count) != NOMOS_OK ||
+            count == 0U) {
+            return NSH_ERR_UNBOUND;
+        }
+        uint32_t     latest_idx = (count <= 16U ? count : 16U) - 1U;
+        nir_module_t mod;
+        if (nomos_package_extract_nir(arenas[latest_idx], NDRON_ARENA_QUANTUM, &mod, NULL, 0U) != NOMOS_OK) {
+            return NSH_ERR_EXEC;
+        }
+        if ((mod.flags & NIR_MOD_DRIVER) != 0U ||
+            (mod.ret_type != (uint8_t)NIR_TY_I64 && mod.ret_type != (uint8_t)NIR_TY_VOID)) {
+            return NSH_ERR_TYPE;
+        }
+
+        uint32_t user_argc  = argc - 1U;
+        bool     inject_ptr = (mod.param_count >= 1U && mod.param_types[0] == (uint8_t)NIR_TY_PTR);
+        uint32_t need_i64   = inject_ptr ? ((uint32_t)mod.param_count - 1U) : (uint32_t)mod.param_count;
+        if (user_argc != need_i64 || user_argc > 3U) {
+            return NSH_ERR_ARITY;
+        }
+        for (uint8_t p = inject_ptr ? 1U : 0U; p < mod.param_count; ++p) {
+            if (mod.param_types[p] != (uint8_t)NIR_TY_I64) {
+                return NSH_ERR_TYPE;
+            }
+        }
+        int64_t iargs[3] = {0, 0, 0};
+        for (uint32_t i = 0U; i < user_argc; ++i) {
+            if (sh->nodes[args[1U + i]].kind != (uint8_t)NSH_VAL_INT) {
+                return NSH_ERR_TYPE;
+            }
+            iargs[i] = sh->nodes[args[1U + i]].i64;
+        }
+
+        int64_t ret_val = 0;
+        if (!sh->exec_nir_fn(sh->exec_nir_ctx, &mod, inject_ptr, iargs, user_argc, &ret_val)) {
+            return NSH_ERR_EXEC;
+        }
+        *out = mk_int(sh, ret_val);
         return NSH_OK;
     }
     default:

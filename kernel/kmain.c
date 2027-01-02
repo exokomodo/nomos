@@ -18,6 +18,7 @@
 #include <nomos/aot_x86_64.h>
 #include <nomos/blake3.h>
 #include <nomos/ipc.h>
+#include <nomos/lang_nir.h>
 #include <nomos/ndron.h>
 #include <nomos/net_cap.h>
 #include <nomos/nir.h>
@@ -34,6 +35,7 @@
 #include "../src/nomos/aot_x86_64.c"
 #include "../src/nomos/blake3.c"
 #include "../src/nomos/ipc.c"
+#include "../src/nomos/lang_nir.c"
 #include "../src/nomos/ndron.c"
 #include "../src/nomos/net_cap.c"
 #include "../src/nomos/nir.c"
@@ -62,11 +64,11 @@
 #define NOMOS_TERM_LINES 26U
 #define NOMOS_TERM_COLS 90U
 
-/* 16 KB-aligned physical Arena slab pool (48 usable slabs + 1 pad slab for UEFI load base) */
-static uint8_t g_phys_arena_pool[49U * NDRON_ARENA_QUANTUM] __attribute__((aligned(NDRON_ARENA_QUANTUM)));
+/* 16 KB-aligned physical Arena slab pool (80 usable slabs + 1 pad slab for UEFI load base) */
+static uint8_t g_phys_arena_pool[81U * NDRON_ARENA_QUANTUM] __attribute__((aligned(NDRON_ARENA_QUANTUM)));
 
-/* 21 x 16 KB fine-grained MMU pool (guarantees >= 10 contiguous 16 KB Arenas in one 2 MB L2 slice) */
-static uint8_t g_fine_mmu_pool[21U * NDRON_ARENA_QUANTUM] __attribute__((aligned(NDRON_ARENA_QUANTUM)));
+/* 26 x 16 KB fine-grained MMU pool (guarantees >= 12 contiguous 16 KB Arenas in one 2 MB L2 slice) */
+static uint8_t g_fine_mmu_pool[26U * NDRON_ARENA_QUANTUM] __attribute__((aligned(NDRON_ARENA_QUANTUM)));
 
 /* 128 KB 16-byte-aligned kernel boot stack */
 uint8_t g_kernel_boot_stack[131072] __attribute__((aligned(16)));
@@ -83,6 +85,7 @@ static nomos_virtio_gpu_dev_t   g_gpu_dev __attribute__((aligned(16)));
 static nomos_virtio_input_dev_t g_input_devs[NOMOS_MAX_INPUT_DEVS] __attribute__((aligned(16)));
 static nomos_hid_state_t        g_hid __attribute__((aligned(16)));
 static nomos_el0_vas_t          g_el0_vas_app __attribute__((aligned(4096)));
+static nomos_el0_vas_t          g_el0_vas_pkg __attribute__((aligned(4096)));
 static uint32_t                 g_desktop_fb[NOMOS_DESKTOP_W * NOMOS_DESKTOP_H] __attribute__((aligned(4096)));
 
 /* Interactive nsh terminal scrollback & command buffer */
@@ -336,6 +339,69 @@ static void compilerd_mint_el0_code_arena(const nir_module_t* mod,
     }
 }
 
+typedef struct kernel_el0_pkg_ctx {
+    nomos_el0_vas_t* vas;
+    uintptr_t        code_arena;
+    uintptr_t        stack_arena;
+    uintptr_t        heap_arena;
+} kernel_el0_pkg_ctx_t;
+
+static kernel_el0_pkg_ctx_t g_el0_pkg_ctx;
+
+/* Dynamic `nsh` -> `compilerd` -> `ASID=2` `EL0` package executor with hardware fault containment */
+static bool kernel_nsh_exec_nir_el0(void*               ctx,
+                                    const nir_module_t* mod,
+                                    bool                inject_scratch_ptr,
+                                    const int64_t*      i64_args,
+                                    uint32_t            i64_argc,
+                                    int64_t*            ret_out) {
+    kernel_el0_pkg_ctx_t* ectx = (kernel_el0_pkg_ctx_t*)ctx;
+    if (ectx == NULL || mod == NULL || ret_out == NULL) {
+        return false;
+    }
+    if ((inject_scratch_ptr && i64_argc > 1U) || (!inject_scratch_ptr && i64_argc > 2U)) {
+        return false;
+    }
+    if ((mod->flags & NIR_MOD_DRIVER) != 0U || nir_verify(mod, NULL) != NIR_OK) {
+        return false;
+    }
+    if (!nomos_arch_protect_16k_arena(ectx->code_arena, true, true, false)) {
+        return false;
+    }
+    memset((void*)ectx->code_arena, 0, NDRON_ARENA_QUANTUM);
+    size_t emitted = 0U;
+    if (nomos_aot_compile_arm64(mod, (uint8_t*)ectx->code_arena, 0x3FE0U, &emitted) != NOMOS_AOT_OK) {
+        (void)nomos_arch_protect_16k_arena(ectx->code_arena, true, false, false);
+        return false;
+    }
+    uint32_t* exit_stub = (uint32_t*)(void*)(ectx->code_arena + 0x3FF0UL);
+    exit_stub[0]        = 0xD2800008U | ((uint32_t)NOMOS_SVC_USER_EXIT << 5U);
+    exit_stub[1]        = 0xD4000001U; /* svc #0 */
+    dcache_clean_inval_range((const void*)ectx->code_arena, NDRON_ARENA_QUANTUM);
+    if (!nomos_arch_protect_16k_arena(ectx->code_arena, true, false, false) ||
+        !nomos_el0_vas_map_16k_arena(ectx->vas, ectx->code_arena, true, true, false, true)) {
+        return false;
+    }
+
+    uint64_t a0 = 0ULL;
+    uint64_t a1 = 0ULL;
+    if (inject_scratch_ptr) {
+        memset((void*)ectx->heap_arena, 0, NDRON_ARENA_QUANTUM);
+        a0 = (uint64_t)ectx->heap_arena;
+        a1 = (i64_argc >= 1U && i64_args != NULL) ? (uint64_t)i64_args[0] : 0ULL;
+    } else {
+        a0 = (i64_argc >= 1U && i64_args != NULL) ? (uint64_t)i64_args[0] : 0ULL;
+        a1 = (i64_argc >= 2U && i64_args != NULL) ? (uint64_t)i64_args[1] : 0ULL;
+    }
+
+    nomos_el0_result_t res = nomos_arch_exec_el0(ectx->vas, ectx->code_arena, ectx->stack_arena, a0, a1);
+    if (res.faulted) {
+        return false;
+    }
+    *ret_out = (mod->ret_type == (uint8_t)NIR_TY_VOID) ? 0 : (int64_t)res.return_val;
+    return true;
+}
+
 /* ---------------- Interactive Desktop Terminal & Supervisor Helpers ---------------- */
 
 static size_t k_strlen(const char* s) {
@@ -544,8 +610,9 @@ static void exec_interactive_nsh_command(const char*       raw_line,
         return;
     }
     if (k_streq(raw_line, "help")) {
-        term_println("Commands: ps  |  ps | count  |  add 20 (mul 11 2)  |  query-tag 'DiskSuperblock");
-        term_println("          spawn 'worker  |  el0-test  |  theme  |  agent  |  clear  |  poweroff");
+        term_println("Commands: ps  |  run-el0 'fib-c23 12  |  run-el0 'tri-scm 100  |  query-tag 'Package");
+        term_println("          compile-c 'sq \"long sq(long x) { return x * x; }\"  |  run-el0 'sq 9");
+        term_println("          compile-scm 'dbl \"(define (dbl x) (+ x x))\"  |  el0-test  |  theme  |  poweroff");
         return;
     }
     if (k_streq(raw_line, "el0-test")) {
@@ -579,6 +646,8 @@ static void exec_interactive_nsh_command(const char*       raw_line,
             err_msg = "=> error: type mismatch";
         } else if (st == NSH_ERR_ARITY) {
             err_msg = "=> error: arity mismatch";
+        } else if (st == NSH_ERR_EXEC) {
+            err_msg = "=> error: compile error or EL0 hardware fault contained!";
         }
         term_println(err_msg);
         uart_puts(err_msg);
@@ -639,17 +708,17 @@ void nomos_kmain(void) {
     __asm__ volatile("mrs %0, MIDR_EL1" : "=r"(midr));
 
     uart_puts("\n============================================================\n");
-    uart_puts("[NOMOS] Nomos C23 Operating System v0.4.0 (M0-M8 EL0 + HiDPI)\n");
+    uart_puts("[NOMOS] Nomos C23 Operating System v0.5.0 (M0-M9 C23/Scheme->NIR @ EL0)\n");
     uart_puts("[NOMOS] Arch: aarch64 | EL=");
     uart_put_u64((current_el >> 2U) & 3ULL);
     uart_puts(" | MIDR=");
     uart_put_hex64(midr);
     uart_puts(" | ArenaQuantum=16384B\n");
 
-    /* Select 8 contiguous 16 KB Arenas guaranteed to lie inside one 2 MB L2 slice */
+    /* Select 11 contiguous 16 KB Arenas guaranteed to lie inside one 2 MB L2 slice */
     const uintptr_t qmask               = (uintptr_t)(NDRON_ARENA_QUANTUM - 1UL);
     uintptr_t       p0                  = ((uintptr_t)g_fine_mmu_pool + qmask) & ~qmask;
-    uintptr_t       fine_base           = ((p0 >> 21U) == ((p0 + 8UL * NDRON_ARENA_QUANTUM - 1UL) >> 21U))
+    uintptr_t       fine_base           = ((p0 >> 21U) == ((p0 + 11UL * NDRON_ARENA_QUANTUM - 1UL) >> 21U))
                                               ? p0
                                               : ((p0 + (2UL << 20U)) & ~((2UL << 20U) - 1UL));
     uintptr_t       code_slot_probe     = fine_base + 0UL * NDRON_ARENA_QUANTUM;
@@ -659,6 +728,10 @@ void nomos_kmain(void) {
     uintptr_t       el0_stack_arena     = fine_base + 4UL * NDRON_ARENA_QUANTUM;
     uintptr_t       el0_ro_dron_arena   = fine_base + 5UL * NDRON_ARENA_QUANTUM;
     uintptr_t       el0_peer_priv_arena = fine_base + 6UL * NDRON_ARENA_QUANTUM;
+    uintptr_t       el0_pkg_code_arena  = fine_base + 7UL * NDRON_ARENA_QUANTUM;
+    uintptr_t       el0_pkg_stack_arena = fine_base + 8UL * NDRON_ARENA_QUANTUM;
+    uintptr_t       el0_pkg_heap_arena  = fine_base + 9UL * NDRON_ARENA_QUANTUM;
+    uintptr_t       el0_pkg_guard_arena = fine_base + 10UL * NDRON_ARENA_QUANTUM;
 
     /* M1: ARMv8 Stage-1 EL1 MMU + VBAR_EL1 + Hardware Fault Isolation + Threads */
     KASSERT(nomos_arch_init_vectors_and_mmu(
@@ -687,11 +760,11 @@ void nomos_kmain(void) {
     uart_put_u64(hz);
     uart_putc('\n');
 
-    /* Initialize CSpace & 48 x 16 KB Physical Arenas */
+    /* Initialize CSpace & 80 x 16 KB Physical Arenas */
     uint32_t  init_pid      = 0U;
     uintptr_t slabs_addr    = ((uintptr_t)g_phys_arena_pool + qmask) & ~qmask;
     void*     aligned_slabs = (void*)slabs_addr;
-    KASSERT(nomos_kernel_init(&g_kernel, aligned_slabs, 48U, &init_pid) == NOMOS_OK, "nomos_kernel_init failed");
+    KASSERT(nomos_kernel_init(&g_kernel, aligned_slabs, 80U, &init_pid) == NOMOS_OK, "nomos_kernel_init failed");
 
     uint32_t store_pid = 0U;
     uint32_t comp_pid  = 0U;
@@ -900,13 +973,60 @@ void nomos_kmain(void) {
     uart_put_u64(g_timer_irq_count);
     uart_puts(") OK\n");
 
-    /* M4: `nsh` Paren-Optional Lisp-1 Shell executing live `|` DRON process pipeline! */
+    /* M4 & M9: `nsh` Lisp-1 Shell + In-OS C23 & R7RS Scheme -> `.nir` -> `EL0` (`ASID=2`) Compilers! */
+    nomos_el0_vas_init(&g_el0_vas_pkg, 2U /* ASID 2 */, nsh_pid);
+    KASSERT(nomos_el0_vas_map_16k_arena(&g_el0_vas_pkg, el0_pkg_stack_arena, true, true, true, false), "pkg stack");
+    KASSERT(nomos_el0_vas_map_16k_arena(&g_el0_vas_pkg, el0_pkg_heap_arena, true, true, true, false), "pkg heap");
+    KASSERT(nomos_el0_vas_map_16k_arena(&g_el0_vas_pkg, el0_pkg_guard_arena, false, false, false, false), "pkg guard");
+    g_el0_pkg_ctx = (kernel_el0_pkg_ctx_t){
+        .vas         = &g_el0_vas_pkg,
+        .code_arena  = el0_pkg_code_arena,
+        .stack_arena = el0_pkg_stack_arena,
+        .heap_arena  = el0_pkg_heap_arena,
+    };
+
     nomos_nsh_init(&g_nsh, &g_kernel, &g_store, nsh_pid, sys_root);
+    nomos_nsh_set_nir_executor(&g_nsh, kernel_nsh_exec_nir_el0, &g_el0_pkg_ctx);
     nsh_ref_t nsh_res = 0U;
     KASSERT(nomos_nsh_eval_line(&g_nsh, "ps | filter (fn (p) (> (:pid p) 1)) | count", &nsh_res) == NSH_OK,
             "M4 nsh pipeline failed");
     KASSERT(nomos_nsh_as_int(&g_nsh, nsh_res) == 6, "M4 nsh process count mismatch");
-    uart_puts("[NOMOS] M4 nsh Lisp-1 Pipeline OK: `ps | filter (> :pid 1) | count` => 6\n");
+
+    /* Compile C23 & R7RS Scheme `.nir` `^Package`s into `stored` and execute them in hardware `EL0` (`ASID=2`)! */
+    KASSERT(nomos_nsh_eval_line(&g_nsh,
+                                "compile-c 'fib-c23 \"long fib(long n) { long a = 0; long b = 1; "
+                                "for (long i = 0; i < n; i++) { long t = a + b; a = b; b = t; } return a; }\"",
+                                &nsh_res) == NSH_OK,
+            "M9 compile-c fib-c23 failed");
+    KASSERT(nomos_nsh_eval_line(&g_nsh, "run-el0 'fib-c23 12 | add 6", &nsh_res) == NSH_OK &&
+                nomos_nsh_as_int(&g_nsh, nsh_res) == 150,
+            "M9 run-el0 fib-c23 failed");
+
+    KASSERT(nomos_nsh_eval_line(&g_nsh,
+                                "compile-scm 'tri-scm \"(define (tri n) (let loop ((i 1) (acc 0)) "
+                                "(if (> i n) acc (loop (+ i 1) (+ acc i)))))\"",
+                                &nsh_res) == NSH_OK,
+            "M9 compile-scm tri-scm failed");
+    KASSERT(nomos_nsh_eval_line(&g_nsh, "100 | run-el0 'tri-scm", &nsh_res) == NSH_OK &&
+                nomos_nsh_as_int(&g_nsh, nsh_res) == 5050,
+            "M9 run-el0 tri-scm failed");
+
+    /* Compile manual-memory C23 package & verify in-bounds `EL0` Arena access + OOB hardware fault containment! */
+    KASSERT(nomos_nsh_eval_line(&g_nsh,
+                                "compile-c 'arena-probe \"long probe(long* mem, long idx) { "
+                                "mem[idx] = 777; return mem[idx]; }\"",
+                                &nsh_res) == NSH_OK,
+            "M9 compile-c arena-probe failed");
+    KASSERT(nomos_nsh_eval_line(&g_nsh, "run-el0 'arena-probe 128", &nsh_res) == NSH_OK &&
+                nomos_nsh_as_int(&g_nsh, nsh_res) == 777,
+            "M9 run-el0 in-bounds manual memory failed");
+    uint64_t faults_before = g_el0_contained_faults;
+    KASSERT(nomos_nsh_eval_line(&g_nsh, "run-el0 'arena-probe 2048", &nsh_res) == NSH_ERR_EXEC &&
+                g_el0_contained_faults == faults_before + 1ULL,
+            "M9 run-el0 OOB manual memory fault not contained by ASID=2 MMU!");
+    sys_root = g_nsh.active_root_cap;
+
+    uart_puts("[NOMOS] M4/M9 nsh + C23/Scheme->NIR @ EL0 (ASID=2) OK: fib-c23(12)+6=150, tri-scm(100)=5050\n");
 
     /* M5 & M7: Register two 2x Retina HiDPI GUI windows (`Nomos Shell` + `Signal Studio + EL0`) */
     nomos_compositor_init(&g_compositor, &g_kernel, comp_pid);
@@ -982,17 +1102,17 @@ void nomos_kmain(void) {
     KASSERT(nomos_ui_end(&g_studio_ui, NULL) == NOMOS_OK, "ui end 2");
 
     /* Seed initial nsh window frame */
-    term_println("Nomos Lisp-1 Shell (nsh) - Zero-Parse DRON v2  |  EL0 Hardware Isolation Active");
+    term_println("Nomos Lisp-1 Shell (nsh) - Zero-Parse DRON v2  |  C23 & Scheme -> NIR @ EL0 Active");
     term_println("Type Lisp-1 commands below (or click quick buttons in the toolbar above):");
-    term_println("  ps   |   ps | filter (fn (p) (> (:pid p) 3)) | count   |   add 20 (mul 11 2)");
-    term_println("  query-tag 'DiskSuperblock   |   spawn 'worker   |   el0-test   |   theme   |   agent");
+    term_println("  run-el0 'fib-c23 12   |   run-el0 'tri-scm 100   |   query-tag 'Package | count");
+    term_println("  compile-c 'sq \"long sq(long x) { return x * x; }\"   |   run-el0 'sq 9");
     term_println("------------------------------------------------------------------------------------------");
     term_println("[boot] virtio-blk DMA ^DiskSuperblock {:version 2027} sealed into BLAKE3 store");
-    term_println("[boot] EL0 NIR sandbox (ASID=1): valid read => 4027 | 3 rogue EL0 faults contained!");
-    term_println("[boot] GICv2 Virtual Timer (INTID 27 @ 250Hz): preemptive kthreads verified!");
+    term_println("[boot] M9 C23 & Scheme -> NIR @ EL0 (ASID=2): fib-c23(12)=>144, tri-scm(100)=>5050");
+    term_println("[boot] EL0 ASID=1/2 MMU fault containment verified (4 rogue faults contained)!");
 
-    static const char NSH_BTN_ID_BUF[5][12]  = {":q-ps", ":q-cnt", ":q-store", ":q-el0", ":q-clear"};
-    static const char NSH_BTN_LBL_BUF[5][12] = {"ps", "ps | count", "query-store", "el0-test", "clear"};
+    static const char NSH_BTN_ID_BUF[5][12]  = {":q-ps", ":q-fib", ":q-scm", ":q-pkgs", ":q-clear"};
+    static const char NSH_BTN_LBL_BUF[5][14] = {"ps", "fib-c23 12", "tri-scm 100", "packages", "clear"};
     const char*       nsh_btn_ids[5];
     const char*       nsh_btn_labels[5];
     for (uint32_t b = 0U; b < 5U; ++b) {
@@ -1071,7 +1191,7 @@ void nomos_kmain(void) {
     uart_puts("B) OK\n");
 
     uint64_t elapsed_ticks = nomos_arch_timer_ticks() - t0;
-    uart_puts("[NOMOS] SELF-TEST PASS: M0-M8 Full OS Stack Verified (");
+    uart_puts("[NOMOS] SELF-TEST PASS: M0-M9 Full OS Stack Verified (");
     uart_put_u64(elapsed_ticks);
     uart_puts(" ticks)\n");
 
@@ -1185,11 +1305,11 @@ void nomos_kmain(void) {
             if (nsh_btn_idx == 0) {
                 quick_cmd = "ps";
             } else if (nsh_btn_idx == 1) {
-                quick_cmd = "ps | count";
+                quick_cmd = "run-el0 'fib-c23 12";
             } else if (nsh_btn_idx == 2) {
-                quick_cmd = "query-tag 'DiskSuperblock";
+                quick_cmd = "run-el0 'tri-scm 100";
             } else if (nsh_btn_idx == 3) {
-                quick_cmd = "el0-test";
+                quick_cmd = "query-tag 'Package";
             } else if (nsh_btn_idx == 4) {
                 quick_cmd = "clear";
             }

@@ -11,7 +11,7 @@
         }                                                                            \
     } while (0)
 
-static uint8_t g_m5_slabs[24U * NDRON_ARENA_QUANTUM] __attribute__((aligned(NDRON_ARENA_QUANTUM)));
+static uint8_t g_m5_slabs[32U * NDRON_ARENA_QUANTUM] __attribute__((aligned(NDRON_ARENA_QUANTUM)));
 
 /* Minimal valid SPIR-V 1.3 vertex/compute shader module header + OpCapability + OpMemoryModel + OpEntryPoint */
 static const uint32_t VALID_SPIRV[] = {
@@ -40,7 +40,7 @@ int main(void) {
     /* 2. End-to-end App -> PublishSlot ^UiFrame -> Compositor -> AI Agent UiInspect & UiAct! */
     nomos_kernel_t k;
     uint32_t       init_pid = 0U;
-    CHECK(nomos_kernel_init(&k, g_m5_slabs, 24U, &init_pid) == NOMOS_OK);
+    CHECK(nomos_kernel_init(&k, g_m5_slabs, 32U, &init_pid) == NOMOS_OK);
 
     uint32_t comp_pid  = 0U;
     uint32_t app_pid   = 0U;
@@ -117,18 +117,50 @@ int main(void) {
     nomos_ui_begin(&ui, "Signal Studio", 16, 16, 200, 180);
     bool export_clicked = nomos_ui_button(&ui, ":export", "Export Mix");
     bool gain_changed   = nomos_ui_slider(&ui, ":gain", "Gain (dB)", &gain_db, -60, 6);
+    nomos_ui_label(&ui, ":status", "Ready | DRON v2", 0U);
     CHECK(export_clicked);
     CHECK(gain_changed && gain_db == -3);
     CHECK(nomos_ui_end(&ui, &fgen) == NOMOS_OK && fgen == 2ULL);
 
-    /* Compositor rasterizes RGBA8888 desktop + window + widgets */
+    /* 3. Compositor rasterizes RGBA8888 desktop + 8x16 glyph text + widgets */
     uint32_t fb[240 * 220];
     uint32_t drawn = 0U;
     CHECK(nomos_compositor_render_rgba(&comp, NOMOS_THEME_PAPER, fb, 240U, 220U, &drawn) == NOMOS_OK);
-    CHECK(drawn == 2U);
+    CHECK(drawn == 3U);
     CHECK(fb[0] == nomos_ui_get_theme(NOMOS_THEME_PAPER).desktop_bg);
     CHECK(fb[20 * 240 + 20] == nomos_ui_get_theme(NOMOS_THEME_PAPER).header_bg);
 
-    printf("All M5 semantic compositor, SPIR-V ^Canvas, and AI Agent UiInspect/UiAct tests passed.\n");
+    /* Verify titlebar glyph pixels were drawn in `text_fg` inside header (x >= 26, y = 20..34) */
+    uint32_t title_fg_pixels = 0U;
+    uint32_t expected_fg     = nomos_ui_get_theme(NOMOS_THEME_PAPER).text_fg;
+    for (uint32_t y = 20U; y < 36U; ++y) {
+        for (uint32_t x = 26U; x < 140U; ++x) {
+            if (fb[y * 240U + x] == expected_fg) {
+                title_fg_pixels++;
+            }
+        }
+    }
+    CHECK(title_fg_pixels > 40U);
+
+    /* 4. M7 Pointer Hit-Testing routes mouse click on button & drag on slider via ^UiIntent! */
+    bool handled = false;
+    /* Button `:export` sits at (x=24..208, y=46..70); slider `:gain` sits at (x=24..208, y=74..98) */
+    CHECK(nomos_compositor_pointer_event(&comp, 60, 56, true, true, &handled) == NOMOS_OK && handled);
+    CHECK(nomos_compositor_pointer_event(&comp, 207, 84, true, false, &handled) == NOMOS_OK && handled);
+
+    nomos_ui_begin(&ui, "Signal Studio", 16, 16, 200, 180);
+    bool mouse_btn_clicked = nomos_ui_button(&ui, ":export", "Export Mix");
+    bool mouse_sld_changed = nomos_ui_slider(&ui, ":gain", "Gain (dB)", &gain_db, -60, 6);
+    CHECK(mouse_btn_clicked);
+    CHECK(mouse_sld_changed && gain_db == 6);
+    CHECK(nomos_ui_end(&ui, &fgen) == NOMOS_OK && fgen == 3ULL);
+
+    /* 5. Full desktop compositor renders status bar + cursor overlay cleanly */
+    CHECK(nomos_compositor_render_desktop(
+              &comp, NOMOS_THEME_MIDNIGHT, "NOMOS v0.3", "60 Hz", 100, 100, false, 7U, fb, 240U, 220U, &drawn) ==
+          NOMOS_OK);
+    CHECK(fb[100 * 240 + 100] == 0xFF0A0D12U); /* Cursor outline pixel at tip (100, 100) */
+
+    printf("All M5 & M7 semantic compositor, 8x16 glyph font, pointer hit-test, and AI Agent tests passed.\n");
     return 0;
 }

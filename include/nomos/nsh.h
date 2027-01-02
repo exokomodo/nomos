@@ -23,8 +23,8 @@ extern "C" {
  *  5. Top-level `|` chains typed DRON streams left-to-right (`ps | filter ... | count`).
  */
 
-#define NSH_MAX_NODES 1024U
-#define NSH_STR_POOL_BYTES 8192U
+#define NSH_MAX_NODES 2048U
+#define NSH_STR_POOL_BYTES 16384U
 #define NSH_MAX_ENV_VARS 96U
 #define NSH_MAX_CLOSURE_PARAMS 4U
 

@@ -1,5 +1,5 @@
 /**
- * Nomos Bare-Metal aarch64 Full-Stack System Bring-Up (M0 through M6):
+ * Nomos Bare-Metal aarch64 Full-Stack System Bring-Up & Interactive Desktop (M0 through M7):
  *  - M0: 16 KB zero-parse DRON v2 arenas + NIR typed SSA verifier
  *  - M1: ARMv8 Stage-1 EL1 MMU (W^X & unmapped Arena traps), VBAR_EL1 `svc #0`, threads, 4-mode IPC
  *  - M2: In-OS `compilerd` + portable `.nir` VirtIO-MMIO (`virtio-blk` DMA & `virtio-gpu` 2D scanout)
@@ -7,6 +7,7 @@
  *  - M4: `nsh` paren-optional Lisp-1 shell executing live `|` DRON process pipelines
  *  - M5: Immediate-mode `^UiFrame` + SPIR-V `^Canvas` + `compositor` rasterizer + AI Agent `UiInspect`/`UiAct`
  *  - M6: `netd` CIDR/domain/HTTPS capability narrowing & `NIR -> x86_64` cross-ISA verification
+ *  - M7: Interactive 800x600 60 Hz Graphical Desktop Session (`virtio-input` keyboard/tablet + PL011 UART)
  */
 
 #define NOMOS_FREESTANDING 1
@@ -43,6 +44,7 @@
 #define PL011_UART0_BASE 0x09000000UL
 #define PL011_UARTDR 0x00U
 #define PL011_UARTFR 0x18U
+#define PL011_FR_RXFE (1U << 4)
 #define PL011_FR_TXFF (1U << 5)
 
 #define QEMU_VIRTIO_MMIO_BASE 0x0A000000UL
@@ -51,8 +53,14 @@
 
 #define PSCI_0_2_FN_SYSTEM_OFF 0x84000008UL
 
-/* 16 KB-aligned physical Arena slab pool (28 usable slabs + 1 pad slab for UEFI load base) */
-static uint8_t g_phys_arena_pool[29U * NDRON_ARENA_QUANTUM] __attribute__((aligned(NDRON_ARENA_QUANTUM)));
+#define NOMOS_DESKTOP_W 800U
+#define NOMOS_DESKTOP_H 600U
+#define NOMOS_MAX_INPUT_DEVS 4U
+#define NOMOS_TERM_LINES 21U
+#define NOMOS_TERM_COLS 54U
+
+/* 16 KB-aligned physical Arena slab pool (48 usable slabs + 1 pad slab for UEFI load base) */
+static uint8_t g_phys_arena_pool[49U * NDRON_ARENA_QUANTUM] __attribute__((aligned(NDRON_ARENA_QUANTUM)));
 
 static uint8_t g_fine_mmu_pool[9U * NDRON_ARENA_QUANTUM] __attribute__((aligned(NDRON_ARENA_QUANTUM)));
 
@@ -60,18 +68,47 @@ static uint8_t g_fine_mmu_pool[9U * NDRON_ARENA_QUANTUM] __attribute__((aligned(
 uint8_t g_kernel_boot_stack[131072] __attribute__((aligned(16)));
 
 /* Subsystem state structures in .bss */
-static nomos_kernel_t     g_kernel __attribute__((aligned(16)));
-static nomos_store_t      g_store __attribute__((aligned(16)));
-static nomos_nsh_t        g_nsh __attribute__((aligned(16)));
-static nomos_compositor_t g_compositor __attribute__((aligned(16)));
-static nomos_ui_client_t  g_studio_ui __attribute__((aligned(16)));
-static nomos_netd_t       g_netd __attribute__((aligned(16)));
-static uint32_t           g_scanout_fb[128U * 96U] __attribute__((aligned(64)));
+static nomos_kernel_t           g_kernel __attribute__((aligned(16)));
+static nomos_store_t            g_store __attribute__((aligned(16)));
+static nomos_nsh_t              g_nsh __attribute__((aligned(16)));
+static nomos_compositor_t       g_compositor __attribute__((aligned(16)));
+static nomos_ui_client_t        g_nsh_ui __attribute__((aligned(16)));
+static nomos_ui_client_t        g_studio_ui __attribute__((aligned(16)));
+static nomos_netd_t             g_netd __attribute__((aligned(16)));
+static nomos_virtio_gpu_dev_t   g_gpu_dev __attribute__((aligned(16)));
+static nomos_virtio_input_dev_t g_input_devs[NOMOS_MAX_INPUT_DEVS] __attribute__((aligned(16)));
+static nomos_hid_state_t        g_hid __attribute__((aligned(16)));
+static uint32_t                 g_desktop_fb[NOMOS_DESKTOP_W * NOMOS_DESKTOP_H] __attribute__((aligned(4096)));
+
+/* Interactive nsh terminal scrollback & command buffer */
+static char     g_term_lines[NOMOS_TERM_LINES][NOMOS_TERM_COLS + 1U];
+static uint32_t g_term_line_count = 0U;
+static char     g_cmd_buf[256];
+static uint32_t g_cmd_len = 0U;
+static char     g_eval_fmt_buf[2048];
 
 extern __attribute__((visibility("hidden"))) uint8_t __bss_start[];
 extern __attribute__((visibility("hidden"))) uint8_t __bss_end[];
 
 static volatile uint64_t g_worker_thread_checksum = 0ULL;
+
+/* Minimal valid SPIR-V 1.3 compute shader module attached to Studio's ^Canvas */
+static const uint32_t SPIRV_STUDIO_SPECTRUM[] = {
+    0x07230203U,
+    0x00010300U,
+    0U,
+    8U,
+    0U,
+    (2U << 16U) | 17U,
+    1U,
+    (3U << 16U) | 14U,
+    0U,
+    1U,
+    (4U << 16U) | 15U,
+    5U,
+    1U,
+    0x6E69616DU,
+};
 
 /* Freestanding C23 compiler-required memory intrinsics */
 void* memset(void* dst, int c, size_t n) {
@@ -130,6 +167,20 @@ static void uart_putc(char c) {
     while ((mmio_read32(PL011_UART0_BASE + PL011_UARTFR) & PL011_FR_TXFF) != 0U) {
     }
     mmio_write32(PL011_UART0_BASE + PL011_UARTDR, (uint32_t)(uint8_t)c);
+}
+
+static bool uart_try_getc(char* ch_out) {
+    if ((mmio_read32(PL011_UART0_BASE + PL011_UARTFR) & PL011_FR_RXFE) != 0U) {
+        return false;
+    }
+    uint32_t dr = mmio_read32(PL011_UART0_BASE + PL011_UARTDR) & 0xFFU;
+    if (dr == 0x7FU) {
+        dr = (uint32_t)'\b';
+    } else if (dr == (uint32_t)'\r') {
+        dr = (uint32_t)'\n';
+    }
+    *ch_out = (char)dr;
+    return true;
 }
 
 static void uart_puts(const char* s) {
@@ -217,6 +268,221 @@ static void* compilerd_mint_code_arena(const nir_module_t* mod, uintptr_t slot_1
     return (void*)slot_16k_addr;
 }
 
+/* ---------------- Interactive Desktop Terminal & AI Agent Helpers ---------------- */
+
+static size_t k_strlen(const char* s) {
+    size_t n = 0U;
+    while (s != NULL && s[n] != '\0') {
+        ++n;
+    }
+    return n;
+}
+
+static bool k_streq(const char* a, const char* b) {
+    size_t i = 0U;
+    while (a[i] != '\0' && b[i] != '\0') {
+        if (a[i] != b[i]) {
+            return false;
+        }
+        ++i;
+    }
+    return a[i] == b[i];
+}
+
+static void k_append_str(char* dst, size_t cap, const char* src) {
+    size_t cur = k_strlen(dst);
+    size_t i   = 0U;
+    while (src[i] != '\0' && cur + 1U < cap) {
+        dst[cur++] = src[i++];
+    }
+    dst[cur] = '\0';
+}
+
+static void k_append_i64(char* dst, size_t cap, int64_t val) {
+    char tmp[24];
+    (void)ui_fmt_i64(tmp, sizeof(tmp), val);
+    k_append_str(dst, cap, tmp);
+}
+
+static void term_push_raw_line(const char* s, size_t len) {
+    char* row = NULL;
+    if (g_term_line_count < NOMOS_TERM_LINES) {
+        row = g_term_lines[g_term_line_count++];
+    } else {
+        for (uint32_t i = 1U; i < NOMOS_TERM_LINES; ++i) {
+            memcpy(g_term_lines[i - 1U], g_term_lines[i], NOMOS_TERM_COLS + 1U);
+        }
+        row = g_term_lines[NOMOS_TERM_LINES - 1U];
+    }
+    size_t n = len < NOMOS_TERM_COLS ? len : NOMOS_TERM_COLS;
+    for (size_t i = 0U; i < n; ++i) {
+        row[i] = s[i];
+    }
+    row[n] = '\0';
+}
+
+static void term_println(const char* s) {
+    size_t total = k_strlen(s);
+    if (total == 0U) {
+        term_push_raw_line("", 0U);
+        return;
+    }
+    size_t off = 0U;
+    while (off < total) {
+        size_t chunk = (total - off) > NOMOS_TERM_COLS ? NOMOS_TERM_COLS : (total - off);
+        term_push_raw_line(s + off, chunk);
+        off += chunk;
+    }
+}
+
+static uint32_t count_active_procs(void) {
+    uint32_t cnt = 0U;
+    for (uint32_t p = 1U; p < NOMOS_MAX_PROCS; ++p) {
+        if (g_kernel.procs[p].active) {
+            cnt++;
+        }
+    }
+    return cnt;
+}
+
+static void ai_agent_auto_tune_studio(uint32_t       agent_pid,
+                                      nomos_ui_cap_t inspect_cap,
+                                      nomos_ui_cap_t act_cap,
+                                      uint32_t*      preset_seq_inout,
+                                      char*          agent_status_out,
+                                      size_t         status_cap) {
+    static const int64_t PRESET_GAIN[3]      = {-6, 2, -1};
+    static const int64_t PRESET_CUTOFF[3]    = {1800, 5400, 3600};
+    static const char    PRESET_NAMES[3][28] = {
+        "Warm (-6dB, 1.8kHz)",
+        "Punch (+2dB, 5.4kHz)",
+        "Broadcast (-1dB, 3.6kHz)",
+    };
+
+    const void* frame_dron = NULL;
+    if (nomos_compositor_inspect(&g_compositor, inspect_cap, &frame_dron, NULL) != NOMOS_OK) {
+        return;
+    }
+    uint32_t idx = (*preset_seq_inout) % 3U;
+    (*preset_seq_inout)++;
+
+    static const char TARGETS[2][8] = {"gain", "cutoff"};
+    int64_t           vals[2]       = {PRESET_GAIN[idx], PRESET_CUTOFF[idx]};
+    for (uint32_t i = 0U; i < 2U; ++i) {
+        nomos_cap_t icap = NOMOS_CAP_INVALID;
+        void*       imem = NULL;
+        if (nomos_sys_arena_create(&g_kernel, agent_pid, &icap, &imem) == NOMOS_OK) {
+            char itxt[96];
+            itxt[0] = '\0';
+            k_append_str(itxt, sizeof(itxt), "^UiIntent {:target :");
+            k_append_str(itxt, sizeof(itxt), TARGETS[i]);
+            k_append_str(itxt, sizeof(itxt), " :op :set-value :value ");
+            k_append_i64(itxt, sizeof(itxt), vals[i]);
+            k_append_str(itxt, sizeof(itxt), "}");
+            if (ndron_parse_text(itxt, k_strlen(itxt), imem, NDRON_ARENA_QUANTUM, NULL) == NDRON_OK) {
+                (void)nomos_compositor_act(&g_compositor, agent_pid, act_cap, icap);
+            } else {
+                (void)nomos_sys_cap_drop(&g_kernel, agent_pid, icap);
+            }
+        }
+    }
+
+    agent_status_out[0] = '\0';
+    k_append_str(agent_status_out, status_cap, "AI Bus: ");
+    k_append_str(agent_status_out, status_cap, PRESET_NAMES[idx]);
+
+    char log_line[96];
+    log_line[0] = '\0';
+    k_append_str(log_line, sizeof(log_line), "[ai-agent] UiAct -> ");
+    k_append_str(log_line, sizeof(log_line), PRESET_NAMES[idx]);
+    term_println(log_line);
+    uart_puts(log_line);
+    uart_putc('\n');
+}
+
+static void exec_interactive_nsh_command(const char*       raw_line,
+                                         uint32_t          init_pid,
+                                         uint32_t          agent_pid,
+                                         nomos_ui_cap_t    studio_inspect_cap,
+                                         nomos_ui_cap_t    studio_act_cap,
+                                         nomos_theme_id_t* theme_inout,
+                                         uint32_t*         worker_seq_inout,
+                                         uint32_t*         agent_seq_inout,
+                                         char*             agent_status_buf,
+                                         size_t            agent_status_cap) {
+    /* Trim leading spaces */
+    while (*raw_line == ' ' || *raw_line == '\t') {
+        raw_line++;
+    }
+    if (*raw_line == '\0') {
+        return;
+    }
+
+    char echo_line[300];
+    echo_line[0] = '\0';
+    k_append_str(echo_line, sizeof(echo_line), "nsh> ");
+    k_append_str(echo_line, sizeof(echo_line), raw_line);
+    term_println(echo_line);
+
+    if (k_streq(raw_line, "clear")) {
+        g_term_line_count = 0U;
+        return;
+    }
+    if (k_streq(raw_line, "help")) {
+        term_println("Commands: ps | ps | count | add 20 (mul 11 2)");
+        term_println("  query-tag 'DiskSuperblock | spawn 'worker");
+        term_println("  theme | agent | clear | poweroff");
+        return;
+    }
+    if (k_streq(raw_line, "theme")) {
+        *theme_inout = (nomos_theme_id_t)(((uint32_t)(*theme_inout) + 1U) % 3U);
+        term_println("=> switched desktop compositor theme");
+        return;
+    }
+    if (k_streq(raw_line, "agent")) {
+        ai_agent_auto_tune_studio(
+            agent_pid, studio_inspect_cap, studio_act_cap, agent_seq_inout, agent_status_buf, agent_status_cap);
+        return;
+    }
+    if (k_streq(raw_line, "poweroff") || k_streq(raw_line, "shutdown") || k_streq(raw_line, "quit")) {
+        uart_puts("[NOMOS] Interactive poweroff requested — shutting down via PSCI.\n");
+        psci_system_off();
+    }
+    (void)init_pid;
+    (void)worker_seq_inout;
+
+    nsh_ref_t    res = NSH_NIL_REF;
+    nsh_status_t st  = nomos_nsh_eval_line(&g_nsh, raw_line, &res);
+    if (st != NSH_OK) {
+        const char* err_msg = "=> error: evaluation failed";
+        if (st == NSH_ERR_SYNTAX) {
+            err_msg = "=> error: syntax error";
+        } else if (st == NSH_ERR_UNBOUND) {
+            err_msg = "=> error: unbound symbol (try 'help')";
+        } else if (st == NSH_ERR_TYPE) {
+            err_msg = "=> error: type mismatch";
+        } else if (st == NSH_ERR_ARITY) {
+            err_msg = "=> error: arity mismatch";
+        }
+        term_println(err_msg);
+        uart_puts(err_msg);
+        uart_putc('\n');
+        return;
+    }
+
+    g_eval_fmt_buf[0] = '=';
+    g_eval_fmt_buf[1] = '>';
+    g_eval_fmt_buf[2] = ' ';
+    size_t written    = 0U;
+    if (nomos_nsh_format(&g_nsh, res, g_eval_fmt_buf + 3U, sizeof(g_eval_fmt_buf) - 3U, &written) == NSH_OK) {
+        term_println(g_eval_fmt_buf);
+        uart_puts(g_eval_fmt_buf);
+        uart_putc('\n');
+    } else {
+        term_println("=> <result truncated>");
+    }
+}
+
 void nomos_kmain(void);
 
 __asm__(".section .text.boot,\"ax\"\n"
@@ -257,7 +523,7 @@ void nomos_kmain(void) {
     __asm__ volatile("mrs %0, MIDR_EL1" : "=r"(midr));
 
     uart_puts("\n============================================================\n");
-    uart_puts("[NOMOS] Nomos C23 Operating System v0.3.0 (M0-M6 Complete)\n");
+    uart_puts("[NOMOS] Nomos C23 Operating System v0.3.0 (M0-M7 Desktop)\n");
     uart_puts("[NOMOS] Arch: aarch64 | EL=");
     uart_put_u64((current_el >> 2U) & 3ULL);
     uart_puts(" | MIDR=");
@@ -299,11 +565,11 @@ void nomos_kmain(void) {
     uart_put_u64(hz);
     uart_putc('\n');
 
-    /* Initialize CSpace & 28 x 16 KB Physical Arenas */
+    /* Initialize CSpace & 48 x 16 KB Physical Arenas */
     uint32_t  init_pid      = 0U;
     uintptr_t slabs_addr    = ((uintptr_t)g_phys_arena_pool + qmask) & ~qmask;
     void*     aligned_slabs = (void*)slabs_addr;
-    KASSERT(nomos_kernel_init(&g_kernel, aligned_slabs, 28U, &init_pid) == NOMOS_OK, "nomos_kernel_init failed");
+    KASSERT(nomos_kernel_init(&g_kernel, aligned_slabs, 48U, &init_pid) == NOMOS_OK, "nomos_kernel_init failed");
 
     uint32_t store_pid = 0U;
     uint32_t comp_pid  = 0U;
@@ -346,17 +612,21 @@ void nomos_kmain(void) {
     *(volatile uint32_t*)code_slot_probe = 0xDEADBEEFU;
     KASSERT(g_mmu_fault_count == 2ULL, "W^X R-X write fault not trapped");
 
-    /* Also verify M6 cross-ISA x86_64 AOT emission of the exact same .nir driver! */
+    /* Verify M6 cross-ISA x86_64 AOT emission of the exact same .nir driver */
     uint8_t x64_code_probe[1024];
     size_t  x64_probe_bytes = 0U;
     KASSERT(nomos_aot_compile_x86_64(&probe_nir, x64_code_probe, sizeof(x64_code_probe), &x64_probe_bytes) ==
                 NOMOS_AOT_OK,
             "M6 NIR->x86_64 cross-AOT failed");
 
-    uintptr_t blk_mmio = 0UL;
-    uint32_t  blk_ver  = 0U;
-    uintptr_t gpu_mmio = 0UL;
-    uint32_t  gpu_ver  = 0U;
+    uintptr_t blk_mmio                          = 0UL;
+    uint32_t  blk_ver                           = 0U;
+    uintptr_t gpu_mmio                          = 0UL;
+    uint32_t  gpu_ver                           = 0U;
+    uintptr_t input_mmios[NOMOS_MAX_INPUT_DEVS] = {0};
+    uint32_t  input_vers[NOMOS_MAX_INPUT_DEVS]  = {0};
+    uint32_t  input_dev_count                   = 0U;
+
     for (uint32_t slot = 0U; slot < QEMU_VIRTIO_MMIO_SLOTS; ++slot) {
         uintptr_t slot_base = QEMU_VIRTIO_MMIO_BASE + (uintptr_t)slot * QEMU_VIRTIO_MMIO_STRIDE;
         int64_t   packed    = aot_probe(slot_base);
@@ -369,20 +639,24 @@ void nomos_kmain(void) {
             } else if (dev_id == VIRTIO_DEV_GPU && gpu_mmio == 0UL) {
                 gpu_mmio = slot_base;
                 gpu_ver  = ver;
+            } else if (dev_id == VIRTIO_DEV_INPUT && input_dev_count < NOMOS_MAX_INPUT_DEVS) {
+                input_mmios[input_dev_count] = slot_base;
+                input_vers[input_dev_count]  = ver;
+                input_dev_count++;
             }
         }
     }
 
-    nomos_cap_t dma_cap   = NOMOS_CAP_INVALID;
-    void*       dma_arena = NULL;
-    KASSERT(nomos_sys_arena_create(&g_kernel, drv_pid, &dma_cap, &dma_arena) == NOMOS_OK, "dma");
+    nomos_cap_t blk_dma_cap   = NOMOS_CAP_INVALID;
+    void*       blk_dma_arena = NULL;
+    KASSERT(nomos_sys_arena_create(&g_kernel, drv_pid, &blk_dma_cap, &blk_dma_arena) == NOMOS_OK, "blk dma");
 
     nomos_cap_t sb_cap   = NOMOS_CAP_INVALID;
     void*       sb_arena = NULL;
     KASSERT(nomos_sys_arena_create(&g_kernel, drv_pid, &sb_cap, &sb_arena) == NOMOS_OK, "sb");
 
     if (blk_mmio != 0UL) {
-        KASSERT(nomos_virtio_blk_read_sector(blk_mmio, blk_ver, dma_arena, 0ULL, sb_arena, aot_notify),
+        KASSERT(nomos_virtio_blk_read_sector(blk_mmio, blk_ver, blk_dma_arena, 0ULL, sb_arena, aot_notify),
                 "virtio-blk DMA failed");
         KASSERT(ndron_validate(sb_arena, 512U) == NDRON_OK, "disk superblock DRON v2 invalid");
         uart_puts("[NOMOS] virtio-blk DMA OK: zero-parse ^DiskSuperblock {:version 2027} loaded\n");
@@ -405,7 +679,6 @@ void nomos_kmain(void) {
     nomos_cap_t pkg_cap = NOMOS_CAP_INVALID;
     void*       pkg_mem = NULL;
     KASSERT(nomos_sys_arena_create(&g_kernel, init_pid, &pkg_cap, &pkg_mem) == NOMOS_OK, "pkg");
-    /* Construct `^Package {:name "studio" :deps {:sb @blake3/<prefix>}}` */
     ndron_builder_t pb;
     ndron_builder_init(&pb, pkg_mem, NDRON_ARENA_QUANTUM);
     uint32_t proot = 0U;
@@ -450,27 +723,30 @@ void nomos_kmain(void) {
     nsh_ref_t nsh_res = 0U;
     KASSERT(nomos_nsh_eval_line(&g_nsh, "ps | filter (fn (p) (> (:pid p) 1)) | count", &nsh_res) == NSH_OK,
             "M4 nsh pipeline failed");
-    /* Active PIDs > 1: stored(2), compositor(3), nsh(4), virtio-drv(5), ai-agent(6), studio(7) = 6 */
     KASSERT(nomos_nsh_as_int(&g_nsh, nsh_res) == 6, "M4 nsh process count mismatch");
     uart_puts("[NOMOS] M4 nsh Lisp-1 Pipeline OK: `ps | filter (> :pid 1) | count` => 6\n");
 
-    /* M5: Immediate-Mode `^UiFrame` + SPIR-V `^Canvas` + AI Agent `UiInspect`/`UiAct` + VirtIO-GPU! */
-    static const uint32_t SPIRV_MIN[] = {
-        0x07230203U,
-        0x00010300U,
-        0U,
-        8U,
-        0U,
-        (2U << 16U) | 17U,
-        1U,
-        (3U << 16U) | 14U,
-        0U,
-        1U,
-        (4U << 16U) | 15U,
-        5U,
-        1U,
-        0x6E69616DU,
-    };
+    /* M5 & M7: Register two live GUI windows (`Nomos Shell` + `Signal Studio`) in `compositor` */
+    nomos_compositor_init(&g_compositor, &g_kernel, comp_pid);
+
+    /* Window 1: `Nomos Shell (nsh)` */
+    nomos_cap_t nsh_ui_w      = NOMOS_CAP_INVALID;
+    nomos_cap_t nsh_ui_r_app  = NOMOS_CAP_INVALID;
+    nomos_cap_t nsh_ui_r_comp = NOMOS_CAP_INVALID;
+    KASSERT(nomos_sys_slot_create(&g_kernel, nsh_pid, &nsh_ui_w, &nsh_ui_r_app) == NOMOS_OK, "nsh ui slot");
+    KASSERT(nomos_sys_slot_share_reader(&g_kernel, nsh_pid, nsh_ui_r_app, comp_pid, &nsh_ui_r_comp) == NOMOS_OK,
+            "nsh ui share");
+    nomos_cap_t nsh_ev_send = NOMOS_CAP_INVALID;
+    nomos_cap_t nsh_ev_b    = NOMOS_CAP_INVALID;
+    nomos_cap_t nsh_ev_recv = NOMOS_CAP_INVALID;
+    KASSERT(nomos_sys_chan_create(&g_kernel, comp_pid, 8U, &nsh_ev_send, &nsh_ev_b) == NOMOS_OK, "nsh ev ch");
+    KASSERT(nomos_sys_chan_grant_ep(&g_kernel, comp_pid, nsh_ev_b, nsh_pid, &nsh_ev_recv) == NOMOS_OK, "nsh ev grant");
+    KASSERT(nomos_compositor_register_window(&g_compositor, nsh_pid, nsh_ui_r_comp, nsh_ev_send, NULL, NULL) ==
+                NOMOS_OK,
+            "reg nsh win");
+    nomos_ui_client_init(&g_nsh_ui, &g_kernel, nsh_pid, nsh_ui_w, nsh_ev_recv);
+
+    /* Window 2: `Signal Studio + AI Agent` */
     nomos_cap_t ui_w      = NOMOS_CAP_INVALID;
     nomos_cap_t ui_r_app  = NOMOS_CAP_INVALID;
     nomos_cap_t ui_r_comp = NOMOS_CAP_INVALID;
@@ -481,24 +757,24 @@ void nomos_kmain(void) {
     nomos_cap_t ev_send = NOMOS_CAP_INVALID;
     nomos_cap_t ev_b    = NOMOS_CAP_INVALID;
     nomos_cap_t ev_recv = NOMOS_CAP_INVALID;
-    KASSERT(nomos_sys_chan_create(&g_kernel, comp_pid, 4U, &ev_send, &ev_b) == NOMOS_OK, "ev ch");
+    KASSERT(nomos_sys_chan_create(&g_kernel, comp_pid, 8U, &ev_send, &ev_b) == NOMOS_OK, "ev ch");
     KASSERT(nomos_sys_chan_grant_ep(&g_kernel, comp_pid, ev_b, studio_pid, &ev_recv) == NOMOS_OK, "ev grant");
 
-    nomos_compositor_init(&g_compositor, &g_kernel, comp_pid);
     nomos_ui_cap_t ui_inspect_cap = 0ULL;
     nomos_ui_cap_t ui_act_cap     = 0ULL;
     KASSERT(nomos_compositor_register_window(
                 &g_compositor, studio_pid, ui_r_comp, ev_send, &ui_inspect_cap, &ui_act_cap) == NOMOS_OK,
-            "reg win");
+            "reg studio win");
 
     nomos_ui_client_init(&g_studio_ui, &g_kernel, studio_pid, ui_w, ev_recv);
-    int64_t gain = -12;
-    nomos_ui_begin(&g_studio_ui, "Studio", 4, 4, 120, 88);
-    (void)nomos_ui_button(&g_studio_ui, ":export", "Export");
-    (void)nomos_ui_slider(&g_studio_ui, ":gain", "Gain", &gain, -60, 6);
-    KASSERT(nomos_ui_canvas_spirv(&g_studio_ui, ":viz", 104, 16, SPIRV_MIN, sizeof(SPIRV_MIN) / 4U, 0xFF3264C8U) ==
-                NOMOS_OK,
-            "spirv canvas");
+    int64_t gain_db   = -12;
+    int64_t cutoff_hz = 2400;
+
+    nomos_ui_begin(&g_studio_ui, "Signal Studio + AI Agent", 492, 38, 294, 548);
+    (void)nomos_ui_canvas_spirv(
+        &g_studio_ui, ":viz", 278, 108, SPIRV_STUDIO_SPECTRUM, sizeof(SPIRV_STUDIO_SPECTRUM) / 4U, 0xFF15243BU);
+    (void)nomos_ui_slider(&g_studio_ui, ":gain", "Gain (dB)", &gain_db, -60, 6);
+    (void)nomos_ui_slider(&g_studio_ui, ":cutoff", "Cutoff (Hz)", &cutoff_hz, 200, 8000);
     KASSERT(nomos_ui_end(&g_studio_ui, NULL) == NOMOS_OK, "ui end 1");
 
     /* AI Agent inspects `^UiFrame` and dispatches `:set-value -3` intent */
@@ -513,21 +789,70 @@ void nomos_kmain(void) {
             "intent parse");
     KASSERT(nomos_compositor_act(&g_compositor, agent_pid, ui_act_cap, intent_cap) == NOMOS_OK, "agent act");
 
-    nomos_ui_begin(&g_studio_ui, "Studio", 4, 4, 120, 88);
-    (void)nomos_ui_button(&g_studio_ui, ":export", "Export");
-    bool slider_updated = nomos_ui_slider(&g_studio_ui, ":gain", "Gain", &gain, -60, 6);
-    KASSERT(slider_updated && gain == -3, "AI agent UiAct slider update failed");
+    nomos_ui_begin(&g_studio_ui, "Signal Studio + AI Agent", 492, 38, 294, 548);
+    (void)nomos_ui_canvas_spirv(
+        &g_studio_ui, ":viz", 278, 108, SPIRV_STUDIO_SPECTRUM, sizeof(SPIRV_STUDIO_SPECTRUM) / 4U, 0xFF15243BU);
+    bool slider_updated = nomos_ui_slider(&g_studio_ui, ":gain", "Gain (dB)", &gain_db, -60, 6);
+    (void)nomos_ui_slider(&g_studio_ui, ":cutoff", "Cutoff (Hz)", &cutoff_hz, 200, 8000);
+    KASSERT(slider_updated && gain_db == -3, "AI agent UiAct slider update failed");
     KASSERT(nomos_ui_end(&g_studio_ui, NULL) == NOMOS_OK, "ui end 2");
 
-    uint32_t drawn_widgets = 0U;
-    KASSERT(nomos_compositor_render_rgba(
-                &g_compositor, NOMOS_THEME_MIDNIGHT, g_scanout_fb, 128U, 96U, &drawn_widgets) == NOMOS_OK &&
-                drawn_widgets == 2U,
-            "compositor render failed");
+    /* Seed initial nsh window frame & render initial 800x600 desktop scanout */
+    term_println("Nomos Lisp-1 Shell (nsh) - Zero-Parse DRON v2");
+    term_println("Type below (or in terminal) or click toolbar:");
+    term_println("  ps | ps | count | add 20 (mul 11 2)");
+    term_println("  query-tag 'DiskSuperblock | spawn 'worker");
+    term_println("  theme | agent | clear | poweroff");
+    term_println("------------------------------------------------------");
+    term_println("[boot] virtio-blk ^DiskSuperblock {:version 2027}");
+    term_println("[boot] ps | filter (> :pid 1) | count => 6");
 
+    static const char NSH_BTN_ID_BUF[4][12]  = {":q-ps", ":q-cnt", ":q-store", ":q-clear"};
+    static const char NSH_BTN_LBL_BUF[4][12] = {"ps", "ps|count", "store", "clear"};
+    const char*       nsh_btn_ids[4];
+    const char*       nsh_btn_labels[4];
+    for (uint32_t b = 0U; b < 4U; ++b) {
+        nsh_btn_ids[b]    = NSH_BTN_ID_BUF[b];
+        nsh_btn_labels[b] = NSH_BTN_LBL_BUF[b];
+    }
+    nomos_ui_begin(&g_nsh_ui, "Nomos Shell (nsh) - Lisp-1 DRON REPL", 14, 38, 464, 548);
+    (void)nomos_ui_button_row(&g_nsh_ui, 4U, nsh_btn_ids, nsh_btn_labels, NULL);
+    for (uint32_t i = 0U; i < g_term_line_count; ++i) {
+        nomos_ui_label(&g_nsh_ui, ":ln", g_term_lines[i], 0U);
+    }
+    nomos_ui_label(&g_nsh_ui, ":prompt", "nsh> _", 0xFF4C8DFFU);
+    KASSERT(nomos_ui_end(&g_nsh_ui, NULL) == NOMOS_OK, "nsh ui end");
+
+    nomos_hid_init(&g_hid, (int32_t)NOMOS_DESKTOP_W, (int32_t)NOMOS_DESKTOP_H);
+    uint32_t drawn_widgets = 0U;
+    KASSERT(nomos_compositor_render_desktop(&g_compositor,
+                                            NOMOS_THEME_MIDNIGHT,
+                                            "NOMOS v0.3  |  aarch64 W^X + DRON v2  |  16KB Arenas",
+                                            "Procs: 7  |  60 Hz  |  AI Bus: Ready",
+                                            g_hid.cursor_x,
+                                            g_hid.cursor_y,
+                                            false,
+                                            0U,
+                                            g_desktop_fb,
+                                            NOMOS_DESKTOP_W,
+                                            NOMOS_DESKTOP_H,
+                                            &drawn_widgets) == NOMOS_OK &&
+                drawn_widgets > 4U,
+            "compositor desktop render failed");
+
+    nomos_cap_t gpu_dma_cap   = NOMOS_CAP_INVALID;
+    void*       gpu_dma_arena = NULL;
+    KASSERT(nomos_sys_arena_create(&g_kernel, drv_pid, &gpu_dma_cap, &gpu_dma_arena) == NOMOS_OK, "gpu dma");
     if (gpu_mmio != 0UL) {
-        KASSERT(nomos_virtio_gpu_present_2d(gpu_mmio, gpu_ver, dma_arena, g_scanout_fb, 128U, 96U, aot_notify),
-                "virtio-gpu 2D scanout transfer failed");
+        KASSERT(nomos_virtio_gpu_init(&g_gpu_dev,
+                                      gpu_mmio,
+                                      gpu_ver,
+                                      gpu_dma_arena,
+                                      g_desktop_fb,
+                                      NOMOS_DESKTOP_W,
+                                      NOMOS_DESKTOP_H,
+                                      aot_notify),
+                "virtio-gpu 800x600 2D scanout init failed");
     }
     uart_puts("[NOMOS] M5 Compositor + SPIR-V + AI Bus + virtio-gpu 2D Scanout OK\n");
 
@@ -546,15 +871,249 @@ void nomos_kmain(void) {
     KASSERT(ndron_parse_text(NET_REQ, sizeof(NET_REQ) - 1U, net_req_mem, NDRON_ARENA_QUANTUM, NULL) == NDRON_OK,
             "net parse");
     KASSERT(nomos_netd_authorize_dron(&g_netd, net_cap, net_req_mem) == NOMOS_OK, "netd authorize failed");
+    (void)nomos_sys_cap_drop(&g_kernel, studio_pid, net_req_cap);
     uart_puts("[NOMOS] M6 netd CIDR/Domain Capability + NIR->x86_64 Cross-AOT (");
     uart_put_u64(x64_probe_bytes);
     uart_puts("B) OK\n");
 
+    /* M7: Initialize any attached VirtIO-Input (keyboard / tablet / mouse) HID devices */
+    uint32_t active_inputs = 0U;
+    for (uint32_t i = 0U; i < input_dev_count; ++i) {
+        nomos_cap_t in_dma_cap = NOMOS_CAP_INVALID;
+        void*       in_dma_mem = NULL;
+        if (nomos_sys_arena_create(&g_kernel, drv_pid, &in_dma_cap, &in_dma_mem) == NOMOS_OK &&
+            nomos_virtio_input_init(
+                &g_input_devs[active_inputs], input_mmios[i], input_vers[i], in_dma_mem, aot_notify)) {
+            active_inputs++;
+        }
+    }
+
     uint64_t elapsed_ticks = nomos_arch_timer_ticks() - t0;
-    uart_puts("[NOMOS] SELF-TEST PASS: M0-M6 Full OS Stack Verified (");
+    uart_puts("[NOMOS] SELF-TEST PASS: M0-M7 Full OS Stack Verified (");
     uart_put_u64(elapsed_ticks);
     uart_puts(" ticks)\n");
-    uart_puts("[NOMOS] BOOT OK — Powering off cleanly via PSCI SYSTEM_OFF.\n");
+
+    /* Headless CI boot (no VirtIO-Input HID devices attached): clean PSCI poweroff */
+    if (active_inputs == 0U || !g_gpu_dev.initialized) {
+        uart_puts("[NOMOS] BOOT OK — Powering off cleanly via PSCI SYSTEM_OFF.\n");
+        uart_puts("============================================================\n");
+        psci_system_off();
+    }
+
+    /* Interactive Graphical Desktop Session (`make run` with Cocoa window + VirtIO-Input HID) */
+    uart_puts("[NOMOS] M7 Interactive Graphical Desktop Active (800x600 @ 60Hz, ");
+    uart_put_u64(active_inputs);
+    uart_puts(" VirtIO-HID devices + UART console)\n");
     uart_puts("============================================================\n");
-    psci_system_off();
+    uart_puts("nsh> ");
+
+    nomos_theme_id_t active_theme  = NOMOS_THEME_MIDNIGHT;
+    uint32_t         worker_seq    = 1U;
+    uint32_t         agent_seq     = 0U;
+    uint32_t         frame_counter = 1U;
+    uint64_t         frame_ticks   = hz / 60ULL;
+    if (frame_ticks == 0ULL) {
+        frame_ticks = 100000ULL;
+    }
+    uint64_t next_frame_due = nomos_arch_timer_ticks() + frame_ticks;
+
+    char store_badge[64];
+    store_badge[0] = '\0';
+    k_append_str(store_badge, sizeof(store_badge), "Store: @blake3/");
+    k_append_str(store_badge, sizeof(store_badge), sb_hex);
+
+    char agent_status[64];
+    agent_status[0] = '\0';
+    k_append_str(agent_status, sizeof(agent_status), "AI Bus: UiAct :gain -> -3 dB");
+
+    for (;;) {
+        nomos_hid_begin_frame(&g_hid);
+        bool saw_pointer = false;
+
+        /* Poll all VirtIO-Input queues (keyboard + tablet + mouse) */
+        for (uint32_t d = 0U; d < active_inputs; ++d) {
+            virtio_input_event_t ev;
+            while (nomos_virtio_input_poll(&g_input_devs[d], &ev)) {
+                nomos_hid_process_event(&g_hid, &ev);
+                if (ev.type == NOMOS_EV_ABS || ev.type == NOMOS_EV_REL ||
+                    (ev.type == NOMOS_EV_KEY && ev.code == NOMOS_BTN_LEFT)) {
+                    saw_pointer = true;
+                }
+            }
+        }
+
+        /* Also accept live typing from PL011 UART terminal (`-serial stdio`) */
+        char uch = '\0';
+        while (uart_try_getc(&uch)) {
+            nomos_hid_push_char(&g_hid, uch);
+        }
+
+        /* Route pointer clicks & slider drags into semantic `^UiIntent` messages */
+        if (saw_pointer || g_hid.left_down || g_hid.left_just_pressed) {
+            (void)nomos_compositor_pointer_event(
+                &g_compositor, g_hid.cursor_x, g_hid.cursor_y, g_hid.left_down, g_hid.left_just_pressed, NULL);
+        }
+
+        /* Process keyboard characters into live nsh command buffer */
+        char kch = '\0';
+        while (nomos_hid_pop_char(&g_hid, &kch)) {
+            if (kch == '\b') {
+                if (g_cmd_len > 0U) {
+                    g_cmd_len--;
+                    g_cmd_buf[g_cmd_len] = '\0';
+                    uart_puts("\b \b");
+                }
+            } else if (kch == '\n') {
+                uart_putc('\n');
+                g_cmd_buf[g_cmd_len] = '\0';
+                exec_interactive_nsh_command(g_cmd_buf,
+                                             init_pid,
+                                             agent_pid,
+                                             ui_inspect_cap,
+                                             ui_act_cap,
+                                             &active_theme,
+                                             &worker_seq,
+                                             &agent_seq,
+                                             agent_status,
+                                             sizeof(agent_status));
+                g_cmd_len    = 0U;
+                g_cmd_buf[0] = '\0';
+                uart_puts("nsh> ");
+            } else if ((uint8_t)kch >= 0x20U && (uint8_t)kch <= 0x7EU && g_cmd_len + 1U < sizeof(g_cmd_buf)) {
+                g_cmd_buf[g_cmd_len++] = kch;
+                g_cmd_buf[g_cmd_len]   = '\0';
+                uart_putc(kch);
+            }
+        }
+
+        /* Pace rendering & VirtIO-GPU scanout flushes to 60 Hz */
+        uint64_t now = nomos_arch_timer_ticks();
+        if (now < next_frame_due) {
+            for (volatile uint32_t pause = 0U; pause < 4000U; ++pause) {
+                __asm__ volatile("yield");
+            }
+            continue;
+        }
+        next_frame_due = now + frame_ticks;
+        frame_counter++;
+
+        /* 1. Immediate-mode tick for Window 1: `Nomos Shell (nsh)` */
+        nomos_ui_theme_t th          = nomos_ui_get_theme(active_theme);
+        int32_t          nsh_btn_idx = -1;
+        nomos_ui_begin(&g_nsh_ui, "Nomos Shell (nsh) - Lisp-1 DRON REPL", 14, 38, 464, 548);
+        if (nomos_ui_button_row(&g_nsh_ui, 4U, nsh_btn_ids, nsh_btn_labels, &nsh_btn_idx)) {
+            const char* quick_cmd = NULL;
+            if (nsh_btn_idx == 0) {
+                quick_cmd = "ps";
+            } else if (nsh_btn_idx == 1) {
+                quick_cmd = "ps | count";
+            } else if (nsh_btn_idx == 2) {
+                quick_cmd = "query-tag 'DiskSuperblock";
+            } else if (nsh_btn_idx == 3) {
+                quick_cmd = "clear";
+            }
+            if (quick_cmd != NULL) {
+                exec_interactive_nsh_command(quick_cmd,
+                                             init_pid,
+                                             agent_pid,
+                                             ui_inspect_cap,
+                                             ui_act_cap,
+                                             &active_theme,
+                                             &worker_seq,
+                                             &agent_seq,
+                                             agent_status,
+                                             sizeof(agent_status));
+            }
+        }
+
+        for (uint32_t i = 0U; i < g_term_line_count; ++i) {
+            uint32_t line_fg = (g_term_lines[i][0] == '=' && g_term_lines[i][1] == '>') ? th.accent : 0U;
+            nomos_ui_label(&g_nsh_ui, ":ln", g_term_lines[i], line_fg);
+        }
+
+        /* Active prompt line (tail-scrolled if > 47 chars) with 2 Hz blinking cursor */
+        char        prompt_line[80];
+        const char* visible_cmd = g_cmd_buf;
+        if (g_cmd_len > 47U) {
+            visible_cmd = g_cmd_buf + (g_cmd_len - 47U);
+        }
+        prompt_line[0] = '\0';
+        k_append_str(prompt_line, sizeof(prompt_line), "nsh> ");
+        k_append_str(prompt_line, sizeof(prompt_line), visible_cmd);
+        if (((frame_counter / 20U) & 1U) == 0U) {
+            k_append_str(prompt_line, sizeof(prompt_line), "_");
+        }
+        g_nsh_ui.layout_cursor_y = 38 + 548 - 26;
+        nomos_ui_label(&g_nsh_ui, ":prompt", prompt_line, th.accent);
+        (void)nomos_ui_end(&g_nsh_ui, NULL);
+
+        /* 2. Immediate-mode tick for Window 2: `Signal Studio + AI Agent` */
+        nomos_ui_begin(&g_studio_ui, "Signal Studio + AI Agent", 492, 38, 294, 548);
+        (void)nomos_ui_canvas_spirv(
+            &g_studio_ui, ":viz", 278, 112, SPIRV_STUDIO_SPECTRUM, sizeof(SPIRV_STUDIO_SPECTRUM) / 4U, 0xFF15243BU);
+        (void)nomos_ui_slider(&g_studio_ui, ":gain", "Gain (dB)", &gain_db, -60, 6);
+        (void)nomos_ui_slider(&g_studio_ui, ":cutoff", "Cutoff (Hz)", &cutoff_hz, 200, 8000);
+        nomos_ui_label(&g_studio_ui, ":st-oid", store_badge, 0U);
+        nomos_ui_label(&g_studio_ui, ":st-net", "Net: 10.42.0.0/16 :443 https", 0U);
+        nomos_ui_label(&g_studio_ui, ":st-ai", agent_status, th.accent);
+
+        if (nomos_ui_button(&g_studio_ui, ":btn-ai", "AI Agent: Auto-Tune UI")) {
+            ai_agent_auto_tune_studio(
+                agent_pid, ui_inspect_cap, ui_act_cap, &agent_seq, agent_status, sizeof(agent_status));
+        }
+        if (nomos_ui_button(&g_studio_ui, ":btn-theme", "Switch Desktop Theme")) {
+            active_theme = (nomos_theme_id_t)(((uint32_t)active_theme + 1U) % 3U);
+            term_println("[compositor] Switched OS theme");
+        }
+        if (nomos_ui_button(&g_studio_ui, ":btn-spawn", "Spawn Isolated Process")) {
+            char wname[24];
+            wname[0] = '\0';
+            k_append_str(wname, sizeof(wname), "worker-");
+            k_append_i64(wname, sizeof(wname), (int64_t)worker_seq++);
+            uint32_t wpid = 0U;
+            if (nomos_sys_spawn(&g_kernel, init_pid, wname, NOMOS_CAP_INVALID, NOMOS_XFER_MOVE, &wpid, NULL, NULL) ==
+                NOMOS_OK) {
+                char sp_msg[64];
+                sp_msg[0] = '\0';
+                k_append_str(sp_msg, sizeof(sp_msg), "[kernel] Spawned ");
+                k_append_str(sp_msg, sizeof(sp_msg), wname);
+                k_append_str(sp_msg, sizeof(sp_msg), " (pid=");
+                k_append_i64(sp_msg, sizeof(sp_msg), (int64_t)wpid);
+                k_append_str(sp_msg, sizeof(sp_msg), ")");
+                term_println(sp_msg);
+            } else {
+                term_println("[kernel] Process table full (max 32)");
+            }
+        }
+        if (nomos_ui_button(&g_studio_ui, ":btn-off", "Power Off Nomos")) {
+            uart_puts("\n[NOMOS] Power Off clicked in GUI — shutting down via PSCI.\n");
+            psci_system_off();
+        }
+        (void)nomos_ui_end(&g_studio_ui, NULL);
+
+        /* 3. Composite desktop + status bar + pointer cursor & flush to VirtIO-GPU scanout */
+        static const char THEME_NAMES[3][12] = {"Midnight", "Paper", "Contrast"};
+        char              right_bar[64];
+        right_bar[0] = '\0';
+        k_append_str(right_bar, sizeof(right_bar), "Procs: ");
+        k_append_i64(right_bar, sizeof(right_bar), (int64_t)count_active_procs());
+        k_append_str(right_bar, sizeof(right_bar), "  |  Theme: ");
+        k_append_str(right_bar, sizeof(right_bar), THEME_NAMES[(uint32_t)active_theme % 3U]);
+        k_append_str(right_bar, sizeof(right_bar), "  |  60 Hz");
+
+        uint32_t anim_phase = frame_counter + (uint32_t)(gain_db + 60);
+        (void)nomos_compositor_render_desktop(&g_compositor,
+                                              active_theme,
+                                              "NOMOS v0.3  |  aarch64 W^X + DRON v2  |  16KB Arenas",
+                                              right_bar,
+                                              g_hid.cursor_x,
+                                              g_hid.cursor_y,
+                                              g_hid.left_down,
+                                              anim_phase,
+                                              g_desktop_fb,
+                                              NOMOS_DESKTOP_W,
+                                              NOMOS_DESKTOP_H,
+                                              NULL);
+        (void)nomos_virtio_gpu_flush(&g_gpu_dev, 0U, 0U, NOMOS_DESKTOP_W, NOMOS_DESKTOP_H);
+    }
 }

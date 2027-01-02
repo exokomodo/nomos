@@ -11,7 +11,7 @@ extern "C" {
 #endif
 
 /**
- * Milestone M2 — CPU-Portable NIR Bytecode VirtIO-MMIO Drivers & Virtqueue Engine.
+ * Milestones M2 & M7 — CPU-Portable NIR Bytecode VirtIO-MMIO Drivers & Interactive HID/GPU Engine.
  *
  * Drivers are authored and distributed as capability-checked `.nir` (`NIR_MOD_DRIVER`)
  * bytecode packages using `NIR_OP_HW_MMIO_LOAD32` / `NIR_OP_HW_MMIO_STORE32`, verified
@@ -62,6 +62,22 @@ extern "C" {
 #define VIRTQ_DESC_F_WRITE 2U
 
 #define NOMOS_VIRTQ_SIZE 8U
+#define NOMOS_INPUT_VIRTQ_MAX 64U
+
+/* VirtIO-Input (Linux evdev) Event Types & Codes */
+#define NOMOS_EV_SYN 0x00U
+#define NOMOS_EV_KEY 0x01U
+#define NOMOS_EV_REL 0x02U
+#define NOMOS_EV_ABS 0x03U
+
+#define NOMOS_REL_X 0x00U
+#define NOMOS_REL_Y 0x01U
+#define NOMOS_ABS_X 0x00U
+#define NOMOS_ABS_Y 0x01U
+#define NOMOS_ABS_MAX 32767
+
+#define NOMOS_BTN_LEFT 0x110U
+#define NOMOS_BTN_RIGHT 0x111U
 
 typedef struct virtq_desc {
     uint64_t addr;
@@ -95,11 +111,59 @@ typedef struct virtio_blk_req_hdr {
     uint64_t sector;
 } virtio_blk_req_hdr_t;
 
+typedef struct virtio_input_event {
+    uint16_t type;
+    uint16_t code;
+    uint32_t value;
+} virtio_input_event_t;
+
 /* Signature of AOT-compiled `virtio_probe.nir`: returns ((version << 16) | device_id), or 0 */
 typedef int64_t (*nomos_virtio_probe_fn_t)(uintptr_t mmio_cap_base);
 
 /* Signature of AOT-compiled `virtio_notify.nir`: notifies `queue_idx` and returns irq status */
 typedef int64_t (*nomos_virtio_notify_fn_t)(uintptr_t mmio_cap_base, int64_t queue_idx);
+
+/* Persistent 60 FPS VirtIO-GPU 2D scanout state */
+typedef struct nomos_virtio_gpu_dev {
+    bool                     initialized;
+    bool                     scanout_bound;
+    uintptr_t                mmio_base;
+    uint32_t                 width;
+    uint32_t                 height;
+    uint16_t                 avail_seq;
+    uint8_t*                 dma_base;
+    nomos_virtio_notify_fn_t aot_notify_fn;
+} nomos_virtio_gpu_dev_t;
+
+/* Persistent VirtIO-Input (keyboard / tablet / mouse) eventq state */
+typedef struct nomos_virtio_input_dev {
+    bool                     initialized;
+    uintptr_t                mmio_base;
+    uint16_t                 qsize;
+    uint16_t                 last_used_idx;
+    uint16_t                 avail_idx;
+    uint8_t*                 dma_base;
+    nomos_virtio_notify_fn_t aot_notify_fn;
+} nomos_virtio_input_dev_t;
+
+/* Unified HID translator (US-QWERTY evdev keymap + absolute tablet + relative mouse) */
+#define NOMOS_HID_CHAR_RING 64U
+
+typedef struct nomos_hid_state {
+    int32_t  screen_w;
+    int32_t  screen_h;
+    int32_t  cursor_x;
+    int32_t  cursor_y;
+    bool     left_down;
+    bool     left_just_pressed;
+    bool     right_down;
+    bool     shift_l;
+    bool     shift_r;
+    bool     caps_lock;
+    uint32_t key_head;
+    uint32_t key_count;
+    char     key_ring[NOMOS_HID_CHAR_RING];
+} nomos_hid_state_t;
 
 /* Constructs portable `.nir` bytecode for VirtIO-MMIO bus probing & status handshake */
 nir_status_t nomos_build_virtio_probe_nir(nir_module_t* out_mod);
@@ -115,7 +179,7 @@ bool nomos_virtio_blk_read_sector(uintptr_t                mmio_base,
                                   void*                    dst_512b,
                                   nomos_virtio_notify_fn_t aot_notify_fn);
 
-/* Initializes a VirtIO-GPU 2D scanout resource and flushes a rendered RGBA8888 framebuffer */
+/* One-shot VirtIO-GPU 2D scanout initializer & frame presenter */
 bool nomos_virtio_gpu_present_2d(uintptr_t                mmio_base,
                                  uint32_t                 mmio_version,
                                  void*                    dma_arena_16k,
@@ -123,6 +187,34 @@ bool nomos_virtio_gpu_present_2d(uintptr_t                mmio_base,
                                  uint32_t                 width,
                                  uint32_t                 height,
                                  nomos_virtio_notify_fn_t aot_notify_fn);
+
+/* Stateful 60 FPS VirtIO-GPU 2D scanout driver (init once, flush dirty rects per frame) */
+bool nomos_virtio_gpu_init(nomos_virtio_gpu_dev_t*  gpu,
+                           uintptr_t                mmio_base,
+                           uint32_t                 mmio_version,
+                           void*                    dma_arena_16k,
+                           const uint32_t*          fb_rgba,
+                           uint32_t                 width,
+                           uint32_t                 height,
+                           nomos_virtio_notify_fn_t aot_notify_fn);
+
+bool nomos_virtio_gpu_flush(nomos_virtio_gpu_dev_t* gpu, uint32_t x, uint32_t y, uint32_t width, uint32_t height);
+
+/* VirtIO-Input (`VIRTIO_DEV_INPUT == 18`) non-blocking eventq driver */
+bool nomos_virtio_input_init(nomos_virtio_input_dev_t* dev,
+                             uintptr_t                 mmio_base,
+                             uint32_t                  mmio_version,
+                             void*                     dma_arena_16k,
+                             nomos_virtio_notify_fn_t  aot_notify_fn);
+
+bool nomos_virtio_input_poll(nomos_virtio_input_dev_t* dev, virtio_input_event_t* ev_out);
+
+/* Unified HID keymap & pointer translator */
+void nomos_hid_init(nomos_hid_state_t* hid, int32_t screen_w, int32_t screen_h);
+void nomos_hid_begin_frame(nomos_hid_state_t* hid);
+void nomos_hid_process_event(nomos_hid_state_t* hid, const virtio_input_event_t* ev);
+void nomos_hid_push_char(nomos_hid_state_t* hid, char c);
+bool nomos_hid_pop_char(nomos_hid_state_t* hid, char* ch_out);
 
 #ifdef __cplusplus
 }

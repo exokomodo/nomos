@@ -12,6 +12,12 @@
         }                                                                            \
     } while (0)
 
+static int64_t mock_notify_fn(uintptr_t mmio_base, int64_t qidx) {
+    uint32_t* regs                      = (uint32_t*)mmio_base;
+    regs[VIRTIO_MMIO_QUEUE_NOTIFY / 4U] = (uint32_t)qidx;
+    return (int64_t)regs[VIRTIO_MMIO_INTERRUPT_STATUS / 4U];
+}
+
 int main(void) {
     nir_module_t probe_ir;
     nir_module_t notify_ir;
@@ -31,6 +37,57 @@ int main(void) {
     size_t  code_bytes = 0U;
     CHECK(nomos_aot_compile_arm64(&decoded_probe, arm64_code, sizeof(arm64_code), &code_bytes) == NOMOS_AOT_OK);
     CHECK(code_bytes > 0U && (code_bytes % 4U) == 0U);
+
+    /* Verify M7 VirtIO-Input eventq driver & US-QWERTY / Tablet HID translator on all hosts */
+    uint8_t  input_dma[16384] __attribute__((aligned(4096)));
+    uint32_t input_mmio[64];
+    memset(input_mmio, 0, sizeof(input_mmio));
+    input_mmio[VIRTIO_MMIO_QUEUE_NUM_MAX / 4U] = 64U;
+
+    nomos_virtio_input_dev_t idev;
+    CHECK(nomos_virtio_input_init(&idev, (uintptr_t)input_mmio, 2U, input_dma, mock_notify_fn));
+    CHECK(idev.qsize == 64U);
+
+    /* Simulate QEMU posting a tablet move + left click + Shift+'9' ('(') + 'p' + 's' + ')' + Enter */
+    virtio_input_event_t* ev_ring  = (virtio_input_event_t*)(void*)(input_dma + 0x2000U);
+    uint16_t*             used_idx = (uint16_t*)(void*)(input_dma + 0x1002U);
+    virtq_used_elem_t*    used_el  = (virtq_used_elem_t*)(void*)(input_dma + 0x1004U);
+
+    ev_ring[0] = (virtio_input_event_t){NOMOS_EV_ABS, NOMOS_ABS_X, 16384U};
+    ev_ring[1] = (virtio_input_event_t){NOMOS_EV_ABS, NOMOS_ABS_Y, 8192U};
+    ev_ring[2] = (virtio_input_event_t){NOMOS_EV_KEY, NOMOS_BTN_LEFT, 1U};
+    ev_ring[3] = (virtio_input_event_t){NOMOS_EV_KEY, 42U /* LEFTSHIFT */, 1U};
+    ev_ring[4] = (virtio_input_event_t){NOMOS_EV_KEY, 10U /* '9' -> '(' */, 1U};
+    ev_ring[5] = (virtio_input_event_t){NOMOS_EV_KEY, 42U /* LEFTSHIFT */, 0U};
+    ev_ring[6] = (virtio_input_event_t){NOMOS_EV_KEY, 25U /* 'p' */, 1U};
+    ev_ring[7] = (virtio_input_event_t){NOMOS_EV_KEY, 31U /* 's' */, 1U};
+    ev_ring[8] = (virtio_input_event_t){NOMOS_EV_KEY, 28U /* ENTER */, 1U};
+    for (uint32_t i = 0U; i < 9U; ++i) {
+        used_el[i].id  = i;
+        used_el[i].len = sizeof(virtio_input_event_t);
+    }
+    *used_idx = 9U;
+
+    nomos_hid_state_t hid;
+    nomos_hid_init(&hid, 800, 600);
+    nomos_hid_begin_frame(&hid);
+
+    virtio_input_event_t polled;
+    uint32_t             cnt = 0U;
+    while (nomos_virtio_input_poll(&idev, &polled)) {
+        nomos_hid_process_event(&hid, &polled);
+        cnt++;
+    }
+    CHECK(cnt == 9U);
+    CHECK(hid.cursor_x >= 399 && hid.cursor_x <= 400);
+    CHECK(hid.cursor_y >= 149 && hid.cursor_y <= 150);
+    CHECK(hid.left_down && hid.left_just_pressed);
+
+    char out_chars[8] = {0};
+    for (int i = 0; i < 4; ++i) {
+        CHECK(nomos_hid_pop_char(&hid, &out_chars[i]));
+    }
+    CHECK(strcmp(out_chars, "(ps\n") == 0);
 
 #if defined(__aarch64__)
     /* Execute AOT-compiled .nir VirtIO probe against simulated MMIO register banks */
@@ -67,6 +124,6 @@ int main(void) {
     nomos_aot_free_code_arena(&notify_arena);
 #endif
 
-    printf("All M2 portable NIR VirtIO bytecode driver tests passed.\n");
+    printf("All M2 & M7 portable NIR VirtIO bytecode driver + HID input tests passed.\n");
     return 0;
 }

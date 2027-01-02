@@ -25,7 +25,7 @@ jobs:
       CONFIG: ${{ matrix.config }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Bazel
         uses: bazel-contrib/setup-bazel@0.19.0
@@ -55,7 +55,7 @@ jobs:
     name: qemu-arm64 (Bare-Metal Microkernel & NIR VirtIO)
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Clang & QEMU AArch64
         run: |

@@ -18,7 +18,7 @@ See [Proposal 0004](../workspace/planning/proposals/0004-nomos.md) and
   - `LP64` typed SSA bytecode (`NIR`) allowing zero-GC manual memory management inside each
     process's MMU sandbox while statically rejecting capability forgery (`NIR_TY_CAP`) and
     unprivileged `MMIO` (`NIR_MOD_DRIVER`).
-- **`M1` — ARMv8 EL1 MMU, `VBAR_EL1` Vectors, Thread Scheduler & Four-Mode Arena IPC — `include/nomos/ipc.h`, `kernel/arch_arm64.h`:**
+- **`M1` — ARMv8 EL1 MMU, `VBAR_EL1` Vectors, Thread Scheduler & Four-Mode Arena IPC — `include/nomos/ipc.h`, `kernel/mmu_arm64.h`, `kernel/trap_gic_arm64.h`, `kernel/kthread.h`:**
   - 39-bit Stage-1 EL1 MMU page tables enforcing hardware `W^X` and unmapped Arena translation
     faults, `svc #0` syscall traps, ARM Generic Timer, and AAPCS64 thread context switching.
   - Generation-counted `CSpace` capabilities, `nomos_sys_spawn` (zero `fork()`), and four
@@ -46,21 +46,21 @@ See [Proposal 0004](../workspace/planning/proposals/0004-nomos.md) and
     masks (`TCP` / `TLS13` / `HTTPS`), and DNS domain suffixes.
   - Pure-C23 System V AMD64 `NIR -> x86_64` `W^X` AOT backend executing identical `.nir` app and
     VirtIO driver packages natively on both `aarch64` and `x86_64` CPUs.
-- **`M7` — Interactive `2560x1600` Retina (2x HiDPI) 60 Hz Graphical Desktop Session — `include/nomos/ui.h`, `include/nomos/virtio_nir.h`, `kernel/kmain.c`:**
+- **`M7` — Interactive `2560x1600` Retina (2x HiDPI) 60 Hz Graphical Desktop Session — `include/nomos/ui.h`, `include/nomos/virtio_nir.h`, `kernel/desktop_session.c`:**
   - Embedded `8x16` ASCII glyph rasterizer with automatic 2x Retina HiDPI (`16x32`) scaling, desktop
     menu bar, software arrow cursor, multi-window chrome, and pointer hit-testing routing mouse
     clicks & slider drags into `^UiIntent` arenas.
   - Non-blocking `virtio-input` (`VIRTIO_DEV_INPUT = 18`) `eventq` keyboard + absolute tablet +
     relative mouse driver, unified US-QWERTY `evdev` HID translator, PL011 UART serial console,
     and stateful 60 FPS `virtio-gpu` scanout presenter (`make run`).
-- **`M8` — Hardware `EL0` Userspace Isolation & Preemptive GICv2 Timer IRQs — `kernel/arch_arm64.h`, `kernel/kmain.c`:**
+- **`M8` — Hardware `EL0` Userspace Isolation & Preemptive GICv2 Timer IRQs — `kernel/mmu_arm64.c`, `kernel/trap_gic_arm64.c`:**
   - Per-process `ASID`-tagged `TTBR0_EL1` user page tables (`AP_RO_EL0 | PXN` `CodeArena`,
     `AP_RW_EL0 | XN` `SP_EL0` stack, `AP_RO_EL0 | XN` sealed `DRON v2` arenas, unmapped peer arenas,
     and `AP_RW_EL1` kernel protection).
   - Genuine `eret` drop to `EL0` (`CurrentEL == 0`), `EL0 -> EL1` `svc #0` syscall bridge, non-fatal
     `EL0` synchronous fault containment, and ARM GICv2/GICv3 + Generic Virtual Timer (`INTID 27`)
     preemptive thread scheduling across `VBAR_EL1 + 0x280` & `+ 0x480`.
-- **`M9` — Freestanding C23 & R7RS Scheme -> `.nir` Compilers & `EL0` Package Execution — `include/nomos/lang_nir.h`, `src/nomos/lang_nir.c`:**
+- **`M9` — Freestanding C23 & R7RS Scheme -> `.nir` Compilers & `EL0` Package Execution — `include/nomos/lang_nir.h`, `src/nomos/c2nir_*.c`, `src/nomos/scm2nir.c`:**
   - Zero-allocation freestanding `nomos_c2nir_compile` (C23 subset with zero-GC manual pointer
     indexing, `for`/`while` loops, `dron_rel_ptr`, and `__driver` MMIO intrinsics) and
     `nomos_scm2nir_compile` (R7RS Scheme subset with zero-GC named-`let` tail-loop lowering,
@@ -68,7 +68,7 @@ See [Proposal 0004](../workspace/planning/proposals/0004-nomos.md) and
   - `DRON v2` `^Package` `.nir` bytecode bundles sealed into `stored` (`BLAKE3-256`) and live
     `compile-c`, `compile-scm`, and `run-el0` commands in `nsh` executing compiled packages inside
     `ASID=2` `EL0` hardware sandboxes with 16 KB manual-memory Arena guard-page fault containment.
-- **`M10` — Anti-Aliased TrueType/Vector Typography, Draggable Z-Order Windows & `Bred` Live IDE — `include/nomos/vecfont.h`, `include/nomos/bred.h`, `src/nomos/ui.c`:**
+- **`M10` — Anti-Aliased TrueType/Vector Typography, Draggable Z-Order Windows & `Bred` Live IDE — `include/nomos/vecfont.h`, `include/nomos/bred.h`, `src/nomos/ttf_sfnt.c`, `src/nomos/ui_render.c`:**
   - Zero-float (`16.16` fixed-point) freestanding `SFNT` TrueType (`.ttf`) quadratic Bézier
     analytical signed-area winding rasterizer (`nomos_ttf_from_dron`, `nomos_ttf_rasterize_glyph`)
     paired with an analytical subpixel-beveled Retina vector glyph atlas and Porter-Duff RGBA8888
@@ -78,14 +78,14 @@ See [Proposal 0004](../workspace/planning/proposals/0004-nomos.md) and
   - Native freestanding `Bred` code editor publishing zero-parse `DRON v2` `^TextBuffer` arenas
     with 64-step delta Undo/Redo, smart C23/Scheme indentation, syntax highlighting, and one-click
     compilation & execution in hardware `EL0` (`ASID=2`).
-- **`M11` — Writable `virtio-blk` Persistent `BLAKE3` Store & Cross-Reboot Recovery — `include/nomos/stored.h`, `include/nomos/virtio_nir.h`, `src/nomos/stored.c`:**
+- **`M11` — Writable `virtio-blk` Persistent `BLAKE3` Store & Cross-Reboot Recovery — `include/nomos/stored.h`, `include/nomos/virtio_nir.h`, `src/nomos/stored_persist.c`:**
   - Synchronous `VIRTIO_BLK_T_OUT` (`nomos_virtio_blk_write_sector`) DMA driver ringing hardware
     virtqueues through AOT-compiled `.nir` (`virtio_notify.nir`).
   - Crash-safe `NCKP` persistent block-device checkpointing (`nomos_store_save_block_device` /
     `nomos_store_load_block_device`) with atomic Sector-1 commit ordering and streaming
     `BLAKE3-256` verification over both the Root CAS table and sealed `DRON v2` object stream,
     preserving compiled `.nir` `^Package`s and `Bred` `^TextBuffer` documents across reboots.
-- **`M12` — 4-Workspace Tiling/Floating Window Manager, Strict Clipping & Direct `nsh` Package Commands — `include/nomos/ui.h`, `include/nomos/nsh.h`, `kernel/kmain.c`:**
+- **`M12` — 4-Workspace Tiling/Floating Window Manager, Strict Clipping & Direct `nsh` Package Commands — `include/nomos/ui.h`, `include/nomos/nsh.h`, `src/nomos/ui_wm.c`, `kernel/term_repl.c`:**
   - Strict window-interior pixel & vector-glyph clipping (`nomos_clip_rect_t`) paired with dynamic
     60 Hz immediate-mode window reflow so terminal scrollback, prompts, and widgets never overflow.
   - 4-Workspace Desktop Manager (`1:Split`, `2:Shell`, `3:Bred`, `4:Studio` via top-bar pills,

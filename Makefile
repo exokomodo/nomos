@@ -96,7 +96,7 @@ run: kernel ## Boot live interactive 2560x1600 Retina Nomos Graphical Desktop wi
 	$(QEMU_AARCH64) -M virt $(QEMU_DISPLAY_ARGS) -m 256M -serial stdio -no-reboot \
 		-drive file=build/disk.img,if=none,format=raw,readonly=on,id=hd0 \
 		-device virtio-blk-device,drive=hd0 \
-		-device virtio-gpu-device \
+		-device virtio-gpu-device,xres=2560,yres=1600 \
 		-device virtio-keyboard-device \
 		-device virtio-tablet-device \
 		-kernel build/nomos-arm64.img

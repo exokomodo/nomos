@@ -209,7 +209,7 @@ bool nomos_virtio_blk_read_sector(uintptr_t                mmio_base,
 
     (void)aot_notify_fn(mmio_base, 0);
 
-    for (uint32_t spin = 0U; spin < 2000000U; ++spin) {
+    for (uint32_t spin = 0U; spin < 200000000U; ++spin) {
         if (used->idx >= 1U) {
             vio_dsb();
             uint32_t isr = vio_mmio_r32(mmio_base, VIRTIO_MMIO_INTERRUPT_STATUS);
@@ -324,7 +324,7 @@ static bool gpu_submit_cmd(uintptr_t                mmio_base,
 
     (void)aot_notify_fn(mmio_base, 0);
 
-    for (uint32_t spin = 0U; spin < 2000000U; ++spin) {
+    for (uint32_t spin = 0U; spin < 200000000U; ++spin) {
         if (used->idx >= *avail_seq_inout) {
             vio_dsb();
             uint32_t isr = vio_mmio_r32(mmio_base, VIRTIO_MMIO_INTERRUPT_STATUS);
@@ -333,6 +333,9 @@ static bool gpu_submit_cmd(uintptr_t                mmio_base,
             }
             return resp_buf->type == VIRTIO_GPU_RESP_OK_NODATA;
         }
+#if defined(__aarch64__)
+        __asm__ volatile("yield");
+#endif
     }
     return false;
 }

@@ -675,14 +675,46 @@ void nomos_hid_process_event(nomos_hid_state_t* hid, const virtio_input_event_t*
             hid->shift_r = pressed;
             return;
         }
+        if (ev->code == 29U /* KEY_LEFTCTRL */) {
+            hid->ctrl_l = pressed;
+            return;
+        }
+        if (ev->code == 97U /* KEY_RIGHTCTRL */) {
+            hid->ctrl_r = pressed;
+            return;
+        }
         if (ev->code == 58U /* KEY_CAPSLOCK */ && ev->value == 1U) {
             hid->caps_lock = !hid->caps_lock;
             return;
         }
-        /* Emit ASCII on key press (1) and key repeat (2) */
+        /* Emit ASCII or navigation keycodes on key press (1) and key repeat (2) */
         if (ev->value == 1U || ev->value == 2U) {
+            if (ev->code == 103U /* KEY_UP */) {
+                nomos_hid_push_char(hid, (char)NOMOS_HID_KEY_UP);
+                return;
+            }
+            if (ev->code == 108U /* KEY_DOWN */) {
+                nomos_hid_push_char(hid, (char)NOMOS_HID_KEY_DOWN);
+                return;
+            }
+            if (ev->code == 105U /* KEY_LEFT */) {
+                nomos_hid_push_char(hid, (char)NOMOS_HID_KEY_LEFT);
+                return;
+            }
+            if (ev->code == 106U /* KEY_RIGHT */) {
+                nomos_hid_push_char(hid, (char)NOMOS_HID_KEY_RIGHT);
+                return;
+            }
+            if (ev->code == 102U /* KEY_HOME */) {
+                nomos_hid_push_char(hid, (char)NOMOS_HID_KEY_HOME);
+                return;
+            }
+            if (ev->code == 107U /* KEY_END */) {
+                nomos_hid_push_char(hid, (char)NOMOS_HID_KEY_END);
+                return;
+            }
             if (ev->code == 111U /* KEY_DELETE */) {
-                nomos_hid_push_char(hid, '\b');
+                nomos_hid_push_char(hid, (char)NOMOS_HID_KEY_DEL_FWD);
                 return;
             }
             if (ev->code == 96U /* KEY_KPENTER */) {
@@ -691,7 +723,18 @@ void nomos_hid_process_event(nomos_hid_state_t* hid, const virtio_input_event_t*
             }
             if (ev->code < 58U) {
                 bool shifted = hid->shift_l || hid->shift_r;
+                bool ctrl    = hid->ctrl_l || hid->ctrl_r;
                 char c       = shifted ? EVDEV_MAP_SHIFT[ev->code] : EVDEV_MAP_NORMAL[ev->code];
+                if (ctrl) {
+                    if (c >= 'a' && c <= 'z') {
+                        nomos_hid_push_char(hid, (char)(c - 'a' + 1));
+                        return;
+                    }
+                    if (c >= 'A' && c <= 'Z') {
+                        nomos_hid_push_char(hid, (char)(c - 'A' + 1));
+                        return;
+                    }
+                }
                 if (hid->caps_lock) {
                     if (c >= 'a' && c <= 'z') {
                         c = (char)(c - 'a' + 'A');

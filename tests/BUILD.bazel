@@ -63,3 +63,10 @@ cc_test(
     copts = NOMOS_COPTS,
     deps = ["//:nomos"],
 )
+
+cc_test(
+    name = "m10_vecfont_bred_test",
+    srcs = ["m10_vecfont_bred.test.c"],
+    copts = NOMOS_COPTS,
+    deps = ["//:nomos"],
+)

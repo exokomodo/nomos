@@ -149,6 +149,15 @@ typedef struct nomos_virtio_input_dev {
 /* Unified HID translator (US-QWERTY evdev keymap + absolute tablet + relative mouse) */
 #define NOMOS_HID_CHAR_RING 64U
 
+/* Single-byte non-printable navigation keycodes emitted by `nomos_hid_process_event` */
+#define NOMOS_HID_KEY_UP 0x11
+#define NOMOS_HID_KEY_DOWN 0x12
+#define NOMOS_HID_KEY_LEFT 0x13
+#define NOMOS_HID_KEY_RIGHT 0x14
+#define NOMOS_HID_KEY_HOME 0x15
+#define NOMOS_HID_KEY_END 0x16
+#define NOMOS_HID_KEY_DEL_FWD 0x7F
+
 typedef struct nomos_hid_state {
     int32_t  screen_w;
     int32_t  screen_h;
@@ -159,6 +168,8 @@ typedef struct nomos_hid_state {
     bool     right_down;
     bool     shift_l;
     bool     shift_r;
+    bool     ctrl_l;
+    bool     ctrl_r;
     bool     caps_lock;
     uint32_t key_head;
     uint32_t key_count;
